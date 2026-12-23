@@ -1,0 +1,10 @@
+node_modules/
+.wrangler/
+.dev.vars*
+.env*
+worker-configuration.d.ts
+__pycache__/
+build/
+*.egg-info/
+._*
+.DS_Store

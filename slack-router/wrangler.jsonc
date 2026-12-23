@@ -1,0 +1,26 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "slack-router",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  // 🔒 寫死帳號，避免誤部署到登入者的其他帳號
+  "account_id": "填入你的 Cloudflare account_id",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  "durable_objects": {
+    "bindings": [{ "name": "ROUTER", "class_name": "Router" }],
+    // 🔒 重新部署立刻換新程式並斷開舊連線，撤銷電腦才會馬上生效
+    "code_update_strategy": { "mode": "immediate" }
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Router"] }],
+  "secrets": { "required": ["SLACK_SIGNING_SECRET"] },
+  "vars": {
+    // 電腦名稱 → 該台金鑰的 SHA-256。金鑰本身只留在那台電腦；拿掉一行就是撤銷那台。
+    "MACHINES": {},
+    // 沒人領的訊息最多留幾天
+    "RETENTION_DAYS": "7",
+    // 送出後多久沒確認就重送
+    "RESEND_SECONDS": "300"
+  }
+}

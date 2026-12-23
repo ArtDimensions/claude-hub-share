@@ -1,0 +1,1 @@
+{ "name": "claude-hub-usage", "version": "1.0.0", "description": "把 Claude 週用量寫進 claude-hub，給 Slack 用量閘門用（不多送請求）" }

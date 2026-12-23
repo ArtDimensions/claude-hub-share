@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "claude-hub"
+dynamic = ["version"]   # 只寫在 claude_hub/__init__.py，免得兩處不一致
+description = "Slack 頻道 ↔ 本機 Claude Code session 的收件轉接（Windows 版）"
+requires-python = ">=3.10"
+dependencies = ["slack_sdk>=3.33,<4", "keyring>=25", "tzdata", "websocket-client>=1.8,<2"]
+
+[project.scripts]
+claude-hub = "claude_hub.cli:main"
+
+[project.gui-scripts]
+claude-hubw = "claude_hub.cli:supervise"
+
+[tool.setuptools]
+packages = ["claude_hub"]
+
+[tool.setuptools.dynamic]
+version = { attr = "claude_hub.__version__" }

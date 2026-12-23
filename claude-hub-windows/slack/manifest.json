@@ -1,0 +1,21 @@
+{
+  "display_information": {
+    "name": "claude-windows",
+    "description": "Windows 電腦上的 Claude。只在登記過的頻道、被名單上的人 @ 時回應。"
+  },
+  "features": {
+    "bot_user": { "display_name": "claude-windows", "always_online": false }
+  },
+  "oauth_config": {
+    "scopes": {
+      "bot": ["app_mentions:read", "channels:history", "groups:history", "chat:write", "users:read", "reactions:write"]
+    }
+  },
+  "settings": {
+    "event_subscriptions": { "bot_events": ["app_mention"] },
+    "interactivity": { "is_enabled": false },
+    "org_deploy_enabled": false,
+    "socket_mode_enabled": true,
+    "token_rotation_enabled": false
+  }
+}
