@@ -1,6 +1,6 @@
 """Slack 轉接：一個機器人、多個登記頻道；被 @ 時把來信送進該頻道登記的收件匣。
 
-🏗️ 對應 Mac 版的 ~/.claude-hub/slack/relay.py（判斷規則相同）。連線用 Socket Mode：由這台電腦主動連出去，不用開對外的埠。
+🏗️ 不走雲端分流時，連線用 Socket Mode：由這台電腦主動連出去，不用開對外的埠。
 🔒 全部在程式層擋、不叫醒模型，log 只記中繼資料：
    - 沒登記的頻道、私訊 → 略過，不回話。
    - 已登記頻道但不在名單 → 略過；對真人回一則只有他看得到的提示，同一人同頻道一天一次。
@@ -8,7 +8,7 @@
    - muted 裡的人 → 完全靜默。
 🔒 用量閘門：週用量達門檻且還沒重置 → 在該串回上限句，不轉送；同一串一小時最多回一次。
 🎯 👀：信真的送進收件 session 才按；session 沒開、信在排隊時不按，送達那一刻才補按。
-🔒 token 放 Windows 認證管理員，只在記憶體裡用。
+🔒 token 放系統的金鑰庫（Windows 認證管理員、Mac 鑰匙圈），只在記憶體裡用。
 """
 import os
 import sys
@@ -238,8 +238,8 @@ def render(event, chan, cfg, name_of, context):
     target = '%s:%s' % (event['channel'], reply_thread)
     lines += ['', '回覆（在同一討論串，以機器人身份發；Slack 不轉 Markdown，用純文字與 1. 2. 條列，不要用 ** 或 #）：',
               "%s reply %s --done - <<'EOF'\n…內容…\nEOF" % (cli_command(), target),
-              '用 PowerShell 時不要用管道傳中文（會變成問號）：先把內容寫成 UTF-8 文字檔，再跑 & %s reply %s --done --file "檔案路徑"'
-              % (cli_command(), target),
+              *(['用 PowerShell 時不要用管道傳中文（會變成問號）：先把內容寫成 UTF-8 文字檔，再跑 & %s reply %s --done --file "檔案路徑"'
+                 % (cli_command(), target)] if osdep.IS_WIN else []),
               '這一則就答完 → --done；只回了「收到、開始做」，之後還要回結果 → 改成 --open "還欠什麼"，做完再回一次並帶 --done。']
     if chan.get('reply_policy'):
         lines.append(chan['reply_policy'])
@@ -434,8 +434,8 @@ def post_reply(cfg, channel, thread, text, session_id, web=None):
     web = web or web_client(app)
     if web is None:
         # 🔒 缺的是哪個就說哪個，不能改用另一個機器人回
-        raise ValueError('Windows 認證管理員裡沒有機器人 %s 的 token，先跑 claude-hub slack bot add' % app if app else
-                         'Windows 認證管理員裡沒有 bot token，先跑 claude-hub slack login')
+        raise ValueError('%s裡沒有機器人 %s 的 token，先跑 claude-hub slack bot add' % (osdep.VAULT, app) if app else
+                         '%s裡沒有 bot token，先跑 claude-hub slack login' % osdep.VAULT)
     r = web.chat_postMessage(channel=cid, text=text, thread_ts=thread)
     log('post ch=%s thread=%s ts=%s' % (channel, thread, r.get('ts')))
     return chan, r
@@ -639,7 +639,7 @@ class Relay:
             unmark_seen(half)
 
         # 啟動時算一次：之後檔案被換掉，正在跑的還是這一份
-        mine = {'os': 'windows', 'version': __version__,
+        mine = {'os': osdep.OS_NAME, 'version': __version__,
                 'digest': cloud_link.code_digest(cloud_link.folder_code(os.path.dirname(os.path.abspath(__file__))))}
 
         self.web, members, rooms = bots, bots.members(log), bots.rooms(log)

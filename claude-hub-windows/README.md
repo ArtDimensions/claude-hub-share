@@ -1,13 +1,15 @@
-# claude-hub（Windows 版）
+# claude-hub：電腦上的收信程式
 
 在 Slack 頻道 @ 機器人，訊息就送進你電腦上指定的那個 Claude Code session；Claude 做完，再由機器人回到原討論串。
 
 運作原理和設定檔寫在 [docs/運作說明.md](docs/運作說明.md)。裝好之後 Claude 平常怎麼收信、回信、換設定，寫在 [docs/AI操作說明.md](docs/AI操作說明.md)。
 
+這份用 Windows 的指令寫。**Mac 先看 [docs/Mac.md](docs/Mac.md)**，裡面列出跟 Windows 不同的地方。
+
 ## 裝之前先知道
 
 - **直接連 Slack 時，一定要另外開一個 Slack App，不能和別台電腦共用同一組 token。** 同一個 App 有兩台電腦連線時，Slack 會把每則訊息隨機分給其中一台，兩邊都會漏信。要兩台共用一個機器人，得改用雲端分流（看下面「改用雲端分流」）。
-- **Claude 要跑在 Windows 本身，不能在 WSL 裡。** Claude Code 需要 2.1.234 以上（`claude --version`）。
+- **在 Windows 上，Claude 要跑在 Windows 本身，不能在 WSL 裡。** Claude Code 需要 2.1.234 以上（`claude --version`）。
 - 需要 Python 3.10 以上。沒有的話：`winget install Python.Python.3.12`
 - 已在 Windows 11 實測：本機訊息送得進 Claude，用雲端分流收發 Slack、關機期間排隊補送都正常（2026-12-24）。**直接連 Slack 的方式還沒在 Windows 上實測**，只有自動測試通過。
 - 第 2 步先確認信送得進 Claude，再設定 Slack。

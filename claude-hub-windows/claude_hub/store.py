@@ -1,7 +1,6 @@
 """資料層：路徑、JSON 讀寫、收件匣登記、用量閘門、未結案討論串。
 
-🏗️ 對應 Mac 版的 ~/.claude-hub/hub.py；用量閘門與未結案討論串的判斷邏輯與 Mac 版相同。
-資料夾（預設 %USERPROFILE%\\.claude-hub）：
+資料夾（Windows 是 %USERPROFILE%\\.claude-hub，Mac 是 ~/.claude-hub）：
    inboxes.json   收件匣登記表：名稱 → 顯示名稱、哪些資料夾的 session 可以收
    sessions.json  開過的 session 的通行碼；從管理頁指定 session 時要用
    slack.json     頻道登記表：頻道 ID → 收件匣、名單、開關、用量門檻

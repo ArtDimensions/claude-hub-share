@@ -3,9 +3,9 @@
 設定
   claude-hub inbox add <收件匣> --folder "<專案資料夾>" [--label "顯示名稱"]
   claude-hub inbox remove <收件匣>
-  claude-hub slack login                         輸入 Slack 的兩把 token，存進 Windows 認證管理員
+  claude-hub slack login                         輸入 Slack 的 token，存進系統的金鑰庫
   claude-hub slack bot [add | remove <App ID>]   這台要用的其他機器人（要用雲端分流）；不帶參數就列出來
-  claude-hub slack logout                        從認證管理員移除
+  claude-hub slack logout                        從金鑰庫移除
   claude-hub slack channel add <頻道ID> --name <頻道名> --inbox <收件匣> --allow <使用者ID>[,<使用者ID>…] [--policy "…"]
   claude-hub slack channel remove|on|off <頻道ID>
   claude-hub slack on|off                        Slack 收件總開關
@@ -28,6 +28,8 @@
 常駐程式與 hook
   claude-hub start|stop                          在背景啟動／停止
   claude-hub install-hooks|uninstall-hooks
+  claude-hub autostart on|off                    （Mac）登入時自動啟動
+  claude-hub mod on|update <外掛資料夾>|off      （Mac）週用量與自動叫醒外掛；update 只換檔案，不會重新開啟
   claude-hub usage | usage-write --percent N --resets-at ISO
   claude-hub wake-claim | wake-done <編號> ok|failed   （叫醒外掛用）
 """
@@ -112,7 +114,8 @@ def _serve():
 
 
 def supervise():
-    """開機捷徑啟動的就是這支（claude-hubw.exe，沒有視窗）：看著常駐程式，當掉就 10 秒後重開；正常停止才結束。"""
+    """登入時自動啟動的就是這支（claude-hubw，沒有視窗）：看著常駐程式，當掉就 10 秒後重開；正常停止才結束。"""
+    osdep.keep_private()
     os.makedirs(store.HOME(), exist_ok=True)
     clear_stop()
     flags = subprocess.CREATE_NO_WINDOW if osdep.IS_WIN else 0
@@ -153,9 +156,10 @@ def cmd_start():
         flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
         subprocess.Popen([exe], creationflags=flags, close_fds=True, cwd=store.HOME(),
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    else:
+    elif not osdep.agent_start():
+        # 🔒 一定要換到自己的資料夾：-c 會先從目前資料夾找模組，在別人給的專案裡啟動就會執行到那裡的檔案
         subprocess.Popen([sys.executable, '-c', 'from claude_hub.cli import supervise; supervise()'],
-                         start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         start_new_session=True, cwd=store.HOME(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL)
     for _ in range(40):
         time.sleep(0.25)
@@ -163,6 +167,57 @@ def cmd_start():
             say('常駐程式已啟動')
             return 0
     return fail('10 秒內沒有起來，看 %s 與 %s' % (store.LOG(), store.path('serve.err')), 1)
+
+
+def cmd_autostart(args):
+    if not osdep.IS_MAC or args not in (['on'], ['off']):
+        return fail('用法（只有 Mac 需要）：claude-hub autostart on|off')
+    owner = osdep.agent_owner()
+    if owner not in (None, osdep.daemon_exe()):
+        return fail('登入時啟動的是另一份 claude-hub，沒有動它：%s\n設定檔在 %s' % (owner, osdep.agent_path()), 1)
+    if args == ['off']:
+        was = not lock_free()          # 🔧 忙著送信時可能幾秒沒回應，不能用 running() 判斷
+        loaded = bool(owner) and osdep.agent_remove()
+        store.save_json(store.path('no-autostart'), {'at': time.time()})      # 更新時不要又打開
+        say('登入時不再自動啟動')
+        if not (was and loaded):
+            return 0
+        # 🎯 拆掉登記時，系統會把正在跑的一起關掉；只是不想登入時啟動的人，信還是要繼續收
+        for _ in range(40):
+            if lock_free():
+                break
+            time.sleep(0.25)
+        return cmd_start()
+    try:
+        os.remove(store.path('no-autostart'))
+    except OSError:
+        pass
+    if not lock_free() and cmd_stop():      # 不是由系統帶著跑的那支要先停，才能換手
+        return 1
+    clear_stop()
+    if not osdep.agent_install():
+        return fail('系統沒有接受自動啟動。到「系統設定 → 一般 → 登入項目」看 claude-hub 有沒有被關掉，再重跑一次', 1)
+    say('登入時自動啟動：%s' % osdep.agent_path())
+    return 0
+
+
+def cmd_mod(args):
+    if osdep.IS_WIN:
+        return fail('Windows 用 install.ps1 -UsageMod 安裝')
+    if args[:1] == ['update'] and len(args) == 2 and os.path.isdir(args[1]):
+        hooks.install_mod(args[1], enable=False)
+        say('外掛已一起更新；Claude 要完全結束（Cmd+Q）再打開才會用新的')
+        return 0
+    if args[:1] == ['on'] and len(args) == 2 and os.path.isdir(args[1]):
+        other = hooks.install_mod(args[1])
+        say('settings.json 的 CLAUDE_CODE_PLUGIN_DIRS 已經有別的值，沒有改。請自行把這個路徑加進去：%s' % hooks.mod_path() if other
+            else '外掛已裝好；Claude 要完全結束（Cmd+Q）再打開才會載入')
+        return 0
+    if args == ['off']:
+        hooks.uninstall_mod()
+        say('外掛已移除')
+        return 0
+    return fail('用法：claude-hub mod on|update <外掛資料夾>|off')
 
 
 def lock_free():
@@ -336,9 +391,11 @@ def change_slack(cmd, rest):
     if cmd == 'logout':
         accounts = ['app-token', 'bot-token', 'cloud-key'] + [relay.bot_account(a) for a in cfg.get('bots') or {}]
         gone = [a for a in accounts if osdep.delete_token(a)]
+        left = [a for a in accounts if a not in gone and osdep.get_token(a)]
         if cfg.pop('bots', None):
             save_slack(cfg)
-        say('已從認證管理員移除：%s' % ('、'.join(gone) or '（本來就沒有）'), '要讓已連上的常駐程式斷線，再跑 claude-hub stop。')
+        say('已從%s移除：%s' % (osdep.VAULT, '、'.join(gone) or '（本來就沒有）'), '要讓已連上的常駐程式斷線，再跑 claude-hub stop。',
+            *(['⚠️ 沒刪掉：%s，請自己到%s刪除' % ('、'.join(left), osdep.VAULT)] if left else []))
         return 0
     if cmd == 'cloud':
         return slack_cloud(cfg, rest)
@@ -417,7 +474,7 @@ def cloud_join(args):
             osdep.set_token('cloud-key', key)
         cfg['cloud_key_for'] = router
         save_slack(cfg)
-    if not cloud_link.join(args[0], router, key, 'windows', platform.node(), args[1] if len(args) == 2 else '', say, webbrowser.open):
+    if not cloud_link.join(args[0], router, key, osdep.OS_NAME, platform.node(), args[1] if len(args) == 2 else '', say, webbrowser.open):
         return 1
     with relay.config_lock():
         cfg = relay.load_config()
@@ -437,7 +494,7 @@ def cloud_join(args):
 
 def slack_cloud(cfg, args):
     if args == ['key'] or args == ['key', '--new']:
-        # 🔒 金鑰只存在這台的認證管理員，畫面上只印 SHA-256；雲端拿到它也無法反推金鑰
+        # 🔒 金鑰只存在這台的金鑰庫，畫面上只印 SHA-256；雲端拿到它也無法反推金鑰
         key = None if '--new' in args else osdep.get_token('cloud-key')
         if not key:
             key, _ = cloud_link.new_key()
@@ -480,7 +537,7 @@ def slack_login():
         if account == 'bot-token' and not same_main(value):
             return fail('沒有存', 1)
         osdep.set_token(account, value)
-        say('  已存進認證管理員')
+        say('  已存進%s' % osdep.VAULT)
     say('完成。常駐程式一分鐘內會自己連上；看 claude-hub status。')
     return 0
 
@@ -613,7 +670,7 @@ def cmd_handover(args):
     name = here(args)
     env = session_env()
     if not all(env.values()):
-        return fail('這裡不是 Claude Code session（或版本太舊，Windows 需要 2.1.234 以上）')
+        return fail('這裡不是 Claude Code session（或版本太舊，需要 2.1.234 以上）')
     r = control.call(dict(env, cmd='handover', inbox=name, cwd=os.getcwd(), source='handover'))
     if not r.get('ok'):
         return fail(r.get('error'), 1)
@@ -791,6 +848,7 @@ def cmd_doctor(args):
 
 def main(argv=None):
     utf8_streams()
+    osdep.keep_private()
     argv = list(sys.argv[1:] if argv is None else argv)
     cmd, args = (argv[0], argv[1:]) if argv else ('help', [])
     table = {
@@ -800,6 +858,7 @@ def main(argv=None):
         'reply': lambda: cmd_reply(args), 'threads': lambda: cmd_threads(args), 'mark': lambda: cmd_mark(args),
         'send': lambda: cmd_send(args), 'doctor': lambda: cmd_doctor(args), 'logs': lambda: cmd_logs(args),
         'usage-write': lambda: cmd_usage_write(args), 'board': lambda: cmd_board(args),
+        'autostart': lambda: cmd_autostart(args), 'mod': lambda: cmd_mod(args),
         'wake-claim': cmd_wake_claim, 'wake-done': lambda: cmd_wake_done(args),
     }
     if cmd == 'usage':

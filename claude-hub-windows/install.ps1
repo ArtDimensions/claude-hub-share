@@ -33,11 +33,22 @@ if (-not $Python) {
 }
 Write-Host "Python：$Python"
 
+# 🎯 更新到一半失敗（例如斷網、settings.json 壞掉），不能就這樣不收信了
+$Stopped = $false
+trap {
+    if ($Stopped -and (Test-Path $ExeW)) {
+        Start-Process -FilePath $ExeW -WorkingDirectory $HubHome
+        Write-Host '更新沒有完成，已重新開始收信。照下面的訊息處理後再跑一次。' -ForegroundColor Yellow
+    }
+    break
+}
+
 # 2. 更新時先停掉正在跑的，否則 .exe 被鎖住裝不進去
 New-Item -ItemType Directory -Force -Path $HubHome | Out-Null
 if (Test-Path $Exe) {
     & $Exe stop
     if ($LASTEXITCODE -ne 0) { throw '背景程式停不下來。登出 Windows 再登入後重跑' }
+    $Stopped = $true
     Start-Sleep -Seconds 2
 }
 

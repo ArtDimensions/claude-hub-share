@@ -1,7 +1,6 @@
 """收件匣：把信送進「目前的收件 session」，送不到就排隊，等 session 開起來再送。
 
-🏗️ 對應 Mac 版的 ~/.workbench-channel/wb_channel.py。Mac 版一個收件匣一支常駐程式；
-   Windows 版全部收在同一支常駐程式裡，加收件匣不用多登記開機項目。
+🏗️ 所有收件匣收在同一支常駐程式裡，加收件匣不用多登記開機項目。
 
 🎯 投遞方式：每個 Claude Code session 有自己的收訊口與通行碼（環境變數 CLAUDE_CODE_MESSAGING_SOCKET／_TOKEN），
    重開就會換。SessionStart hook 每次開機把「session ID → 通行碼」登記進來；

@@ -127,7 +127,7 @@
        npx wrangler secret put SLACK_SIGNING_SECRET_A0XXXXXXXXX
 
 2. **自己**：Event Subscriptions 的 Request URL 填同一個網址（`…/slack/events`）→ Socket Mode 關掉。
-3. **自己**：在要用它回覆的電腦加上它的 `xoxb-` token，再重開收信程式。Windows 是 `claude-hub slack bot add`；Mac 是 `relay.py bot add`。它要有 `users:read` 權限，程式才認得出是哪個 App。
+3. **自己**：在要用它回覆的電腦加上它的 `xoxb-` token，再重開收信程式。指令是 `claude-hub slack bot add`。它要有 `users:read` 權限，程式才認得出是哪個 App。
 4. 管理頁「新增頻道」會多一個「哪個機器人」。同一個頻道有兩個機器人時，各自新增一次，名單、開關、session 都分開。
 
 - 頻道在雲端的名稱：第一個 App 就是頻道 ID，其他的是 `App ID:頻道 ID`。電腦上則是主要機器人用頻道 ID。回覆指令裡看到這種寫法是正常的，照貼就好。

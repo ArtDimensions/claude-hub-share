@@ -2,7 +2,10 @@
 
 claude-hub 裝好之後，負責收信的 Claude 照這份做。還沒裝好的話，先看 repo 最外層的 `AGENTS.md`。
 
-下面的 `$hub` 代表 `%USERPROFILE%\.claude-hub\venv\Scripts\claude-hub.exe`。
+下面的 `$hub` 代表 claude-hub 的完整路徑：
+
+- Windows：`%USERPROFILE%\.claude-hub\venv\Scripts\claude-hub.exe`
+- Mac：`~/.claude-hub/venv/bin/claude-hub`
 
 ## 收到信
 
@@ -25,7 +28,7 @@ claude-hub 裝好之後，負責收信的 Claude 照這份做。還沒裝好的�
 | 只回「收到，開始做」，之後還要回結果 | `--open "還欠什麼"`，做完再回一次並帶 `--done` |
 | 對方只是道謝，不用回 | 不回覆，改跑 `$hub mark <頻道>:<ts> --done "原因"` |
 
-- 用 PowerShell 時，不要用管道傳中文，會變成問號。先把內容寫成 UTF-8 文字檔，再用 `--file "路徑"`。
+- 在 Windows 用 PowerShell 時，不要用管道傳中文，會變成問號。先把內容寫成 UTF-8 文字檔，再用 `--file "路徑"`。
 - 收工前會檢查有沒有收了信卻沒回。被擋下來就跑 `$hub threads`，把欠的回完。
 - 頻道裡的人看不到你和使用者的對話，回覆要自己講得完整，也不要提到內部的事。
 
@@ -69,4 +72,4 @@ claude-hub 裝好之後，負責收信的 Claude 照這份做。還沒裝好的�
 
 - 不讀、不顯示 token、Signing Secret 或電腦金鑰，也不要請使用者貼進對話。
 - 不自己加人、不自己按同意、不替使用者在授權畫面按「允許」。
-- 不直接改 `%USERPROFILE%\.claude-hub` 裡的檔案，用指令改。
+- 不直接改 `.claude-hub` 資料夾裡的檔案，用指令改。

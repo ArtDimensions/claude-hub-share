@@ -6,7 +6,7 @@
  * 🔧 每個開著的 session 都會載入，同一筆只有一個領得到。平常每兩秒只讀一個小檔，沒有工作時不啟動任何程式。
  * 🔒 失敗一律吞掉，不能讓 session 因此出錯；信照舊排隊，管理頁會顯示叫醒失敗。
  */
-const CLI = ['__CLAUDE_HUB_EXE__'] // install.ps1 會換成實際路徑
+const CLI = ['__CLAUDE_HUB_EXE__'] // 安裝程式會換成實際路徑
 const FLAG = '__CLAUDE_HUB_HOME__/wake.json.waiting'
 const SERVER = 'ccd_session_mgmt' // Claude App 內建；終端機開的 session 沒有，就不去領
 

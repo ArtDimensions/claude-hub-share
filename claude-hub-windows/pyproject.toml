@@ -5,8 +5,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "claude-hub"
 dynamic = ["version"]   # 只寫在 claude_hub/__init__.py，免得兩處不一致
-description = "Slack 頻道 ↔ 本機 Claude Code session 的收件轉接（Windows 版）"
-requires-python = ">=3.10"
+description = "Slack 頻道 ↔ 本機 Claude Code session 的收件轉接（Windows、Mac）"
+requires-python = ">=3.9"
 dependencies = ["slack_sdk>=3.33,<4", "keyring>=25", "tzdata", "websocket-client>=1.8,<2"]
 
 [project.scripts]

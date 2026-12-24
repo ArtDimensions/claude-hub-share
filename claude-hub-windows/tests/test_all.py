@@ -2,9 +2,12 @@
 執行：python -m unittest discover -s tests -v（要先裝好套件）
 """
 import errno
+import glob
 import io
 import json
 import os
+import plistlib
+import shutil
 import socket
 import subprocess
 import sys
@@ -45,6 +48,16 @@ def run_cli(*args, stdin='', tty=False):
         except SystemExit as e:
             code = e.code
     return code, out.getvalue(), err.getvalue()
+
+
+def run_cli_in(folder):
+    """從指定的資料夾啟動背景程式，跟使用者在專案裡打 claude-hub start 一樣。"""
+    old = os.getcwd()
+    os.chdir(folder)
+    try:
+        return run_cli('start')[0]
+    finally:
+        os.chdir(old)
 
 
 class FakeSession:
@@ -1334,13 +1347,194 @@ class AutoWake(Base):
         self.assertIsNone(self.state())
 
 
+@unittest.skipIf(IS_WIN, '只有 Mac 會用到')
+class Mac(Base):
+    """在 Mac 上安裝要多做的事。不碰真的鑰匙圈、launchd 與 ~/Library。"""
+
+    def setUp(self):
+        super().setUp()
+        self.calls, self.fail = [], ()
+        self.agents = os.path.join(TMP, 'agents')
+        shutil.rmtree(self.agents, ignore_errors=True)
+
+        def launchctl(*a):
+            self.calls.append(a[0])
+            return a[0] not in self.fail
+        for name, value in (('IS_MAC', True), ('agents_dir', lambda: self.agents), ('_launchctl', launchctl)):
+            m = mock.patch.object(osdep, name, value)
+            m.start()
+            self.addCleanup(m.stop)
+
+    def test_home_comes_from_where_it_is_installed(self):
+        """🔒 沒有裝在 venv 裡、也沒指定資料夾就拒絕，不能猜到別套程式的資料夾。"""
+        with mock.patch.dict(os.environ), mock.patch.object(sys, 'prefix', '/Users/你的帳號/.claude-hub/venv'):
+            del os.environ['CLAUDE_HUB_HOME']
+            self.assertEqual(osdep.hub_home(), '/Users/你的帳號/.claude-hub')
+            with mock.patch.object(sys, 'prefix', '/usr/local'):
+                self.assertRaises(SystemExit, osdep.hub_home)
+
+    def test_token_goes_to_the_real_keychain_only(self):
+        """🔒 不看使用者的 keyring 設定檔：那裡可能指到明文檔案。"""
+        from keyring.backends import macOS
+        with mock.patch.dict(os.environ):
+            del os.environ['CLAUDE_HUB_NO_SLACK']
+            self.assertIsInstance(osdep._keyring(), macOS.Keyring)
+        self.assertIsNone(osdep._keyring())
+
+    def test_autostart(self):
+        self.assertEqual(run_cli('autostart', 'on')[0], 0)
+        with open(osdep.agent_path(), 'rb') as f:
+            job = plistlib.load(f)
+        self.assertEqual(job['ProgramArguments'], [os.path.join(os.path.dirname(sys.executable), 'claude-hubw')])
+        self.assertTrue(job['RunAtLoad'])
+        self.assertEqual(job['KeepAlive'], {'SuccessfulExit': False})            # 自己停的不要又被叫起來
+        self.assertEqual(job['EnvironmentVariables']['CLAUDE_CONFIG_DIR'], os.environ['CLAUDE_CONFIG_DIR'])
+        self.assertIn('bootstrap', self.calls)
+        self.assertTrue(osdep.agent_start())
+        self.assertIn('kickstart', self.calls)
+        self.assertEqual(run_cli('autostart', 'off')[0], 0)
+        self.assertFalse(os.path.exists(osdep.agent_path()))
+        self.assertFalse(osdep.agent_start())
+
+    def test_autostart_failure_is_reported(self):
+        self.fail = ('bootstrap',)
+        with mock.patch.object(osdep.time, 'sleep'):
+            code, _, err = run_cli('autostart', 'on')
+        self.assertEqual(code, 1)
+        self.assertIn('登入項目', err)
+
+    def test_other_copy_is_left_alone(self):
+        """別的資料夾裝的那份，start 不能把它叫起來，off 也不能拆掉它。"""
+        os.makedirs(self.agents)
+        for exe, home in (('/別的/venv/bin/claude-hubw', store.HOME()), (osdep.daemon_exe(), '/別的'), (osdep.daemon_exe(), None)):
+            with open(osdep.agent_path(), 'wb') as f:
+                plistlib.dump({'ProgramArguments': [exe], **({'WorkingDirectory': home} if home else {})}, f)
+            self.assertFalse(osdep.agent_start())
+            self.assertEqual(run_cli('autostart', 'off')[0], 1)
+            self.assertEqual(run_cli('autostart', 'on')[0], 1)
+            self.assertTrue(os.path.exists(osdep.agent_path()))
+            self.assertEqual(self.calls, [])
+
+    def test_files_are_private(self):
+        """🔒 Mac 的家目錄同一台的其他使用者可能進得來：信件與通行碼只給本人讀。"""
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        shutil.rmtree(store.HOME(), ignore_errors=True)
+        run_cli('inbox', 'add', 'box', '--folder', PROJ)
+        store.append_jsonl(store.path('data', 'box', 'mailbox.jsonl'), {'a': 1})
+        for p in (store.HOME(), store.path('data', 'box'), store.INBOXES(), store.path('data', 'box', 'mailbox.jsonl')):
+            self.assertEqual(os.stat(p).st_mode & 0o077, 0, p)
+
+    def test_linked_settings_stay_linked(self):
+        """把設定檔連結到別處管理的人（dotfiles），存檔不能把連結換成一般檔案。"""
+        real, path = os.path.join(TMP, 'dotfiles.json'), hooks.settings_path()
+        with open(real, 'w') as f:
+            f.write('{"model": "opus"}')
+        if os.path.lexists(path):
+            os.remove(path)
+        os.symlink(real, path)
+        self.addCleanup(os.remove, path)
+        hooks.install()
+        self.assertTrue(os.path.islink(path))
+        with open(real) as f:
+            self.assertEqual(json.load(f)['model'], 'opus')
+        self.assertTrue(hooks.installed()['Stop'])
+
+    def test_mod(self):
+        src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'usage-mod')
+        path = hooks.settings_path()
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        with open(path, 'w') as f:
+            json.dump({'env': {'A': '1'}}, f)
+        self.assertEqual(run_cli('mod', 'on', src)[0], 0)
+        with open(path) as f:
+            self.assertEqual(json.load(f)['env'], {'A': '1', 'CLAUDE_CODE_PLUGIN_DIRS': store.path('usage-mod')})
+        for name in ('register.ts', 'wake.ts'):
+            with open(store.path('usage-mod', 'hooks', name), encoding='utf-8') as f:
+                text = f.read()
+            self.assertNotIn('__CLAUDE_HUB', text)
+            self.assertIn(hooks.exe_path(), text)
+        self.assertEqual(run_cli('mod', 'off')[0], 0)
+        with open(path) as f:
+            self.assertEqual(json.load(f)['env'], {'A': '1'})
+        self.assertFalse(os.path.exists(store.path('usage-mod')))
+        with open(path, 'w') as f:
+            json.dump({'env': {'CLAUDE_CODE_PLUGIN_DIRS': '/別的'}}, f)
+        code, out, _ = run_cli('mod', 'on', src)
+        self.assertEqual(code, 0)
+        self.assertIn('沒有改', out)
+        run_cli('mod', 'off')
+        with open(path) as f:
+            self.assertEqual(json.load(f)['env'], {'CLAUDE_CODE_PLUGIN_DIRS': '/別的'})
+
+    def test_mod_stays_off_after_update(self):
+        """使用者停用外掛後，更新只換檔案，不能又把它開回來。"""
+        src, path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'usage-mod'), hooks.settings_path()
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        with open(path, 'w') as f:
+            f.write('{}')
+        self.assertEqual(run_cli('mod', 'update', src)[0], 0)
+        with open(path) as f:
+            self.assertEqual(json.load(f), {})
+        self.assertTrue(os.path.exists(store.path('usage-mod', 'hooks', 'wake.ts')))
+        with open(path, 'w') as f:                       # 照提示把路徑加進清單的人，不要每次都再提示
+            json.dump({'env': {'CLAUDE_CODE_PLUGIN_DIRS': '/別的' + os.pathsep + store.path('usage-mod')}}, f)
+        self.assertNotIn('沒有改', run_cli('mod', 'on', src)[1])
+        run_cli('mod', 'off')
+        with open(path) as f:
+            self.assertEqual(json.load(f)['env'], {'CLAUDE_CODE_PLUGIN_DIRS': '/別的'})
+
+    def test_autostart_off_keeps_receiving(self):
+        """拆掉登記時，系統會把正在跑的一起關掉；只是不想登入時啟動的人，信還是要收。"""
+        run_cli('autostart', 'on')
+        self.assertFalse(os.path.exists(store.path('no-autostart')))
+        busy = mock.patch.object(cli, 'running', lambda: None)               # 忙著送信、沒回應，但其實在跑
+        with busy, mock.patch.object(cli, 'lock_free', side_effect=[False, True]), mock.patch.object(cli, 'cmd_start', return_value=0) as start:
+            self.assertEqual(run_cli('autostart', 'off')[0], 0)
+        start.assert_called_once()
+        self.assertTrue(os.path.exists(store.path('no-autostart')))
+
+    def test_speaks_mac(self):
+        self.assertEqual(osdep.OS_NAME, 'mac')
+        event = {'channel': 'C0AAAAAAA', 'ts': '1.1', 'user': 'U0AAAAAAA', 'text': 'hi'}
+        letter = R.render(event, {'name': 'x'}, {'owner_name': '我'}, lambda u: u, [])
+        self.assertIn("<<'EOF'", letter)
+        self.assertNotIn('PowerShell', letter)
+
+
+class Backup(Base):
+    def test_first_backup_survives(self):
+        """安裝時會連續改兩次設定，常在同一秒：使用者的原檔不能被第二份備份蓋掉。"""
+        path = hooks.settings_path()
+        for f in glob.glob(path + '*'):
+            os.remove(f)
+        self.addCleanup(lambda: [os.remove(f) for f in glob.glob(path + '*')])
+        with open(path, 'w') as f:
+            f.write('{"原檔": 1}')
+        with mock.patch.object(hooks.time, 'strftime', return_value='20261224-210000'):
+            hooks.install()
+            hooks.install()
+            hooks.install()
+        backups = sorted(glob.glob(path + '.bak-*'))
+        self.assertEqual(len(backups), 3)
+        with open(backups[0], encoding='utf-8') as f:
+            self.assertEqual(json.load(f), {'原檔': 1})
+
+
 class RealDaemon(Base):
     def test_start_send_stop(self):
         def hub(*a, **kw):
             return subprocess.run([sys.executable, '-m', 'claude_hub', *a], capture_output=True, encoding='utf-8',
                                   timeout=30, **kw)
         self.addCleanup(hub, 'stop')                              # 開到一半失敗也要收掉，不留背景程式
-        self.assertEqual(hub('start').returncode, 0)
+        # 🔒 在別人給的專案裡啟動：那裡的 Python 檔不能被執行
+        bad = os.path.join(TMP, 'bad')
+        os.makedirs(bad, exist_ok=True)
+        for name in ('datetime.py', 'json.py', 'plistlib.py'):
+            with open(os.path.join(bad, name), 'w') as f:
+                f.write('open(%r, "w").close()\n' % os.path.join(TMP, 'ran'))
+        self.assertEqual(run_cli_in(bad), 0)
+        self.assertFalse(os.path.exists(os.path.join(TMP, 'ran')))
         try:
             self.assertEqual(hub('serve').returncode, 0)          # 第二支自己讓開
             r = json.loads(hub('send', 'box', '-', input='中文 👀 測試').stdout)

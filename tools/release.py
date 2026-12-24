@@ -16,8 +16,7 @@ sys.path.insert(0, str(ROOT / 'slack-router' / 'client'))
 import cloud_link   # noqa: E402
 
 OUT = ROOT / 'slack-router' / 'admin' / 'releases.json'
-WIN, MAC, SHARED = ROOT / 'claude-hub-windows' / 'claude_hub', ROOT / 'claude-hub-mac' / 'cloud.py', \
-    [ROOT / 'slack-router' / 'client' / n for n in ('cloud_link.py', 'wake.py')]
+APP = ROOT / 'claude-hub-windows' / 'claude_hub'
 
 
 def version(path, name):
@@ -25,9 +24,8 @@ def version(path, name):
 
 
 def current():
-    now = {'windows': (version(WIN / '__init__.py', '__version__'), cloud_link.code_digest(cloud_link.folder_code(str(WIN))))}
-    if MAC.exists():                      # 分享版沒有 Mac
-        now['mac'] = (version(MAC, 'VERSION'), cloud_link.code_digest([str(p) for p in [MAC, *SHARED]]))
+    app = (version(APP / '__init__.py', '__version__'), cloud_link.code_digest(cloud_link.folder_code(str(APP))))
+    now = {'windows': app, 'mac': app}      # 同一份程式
     return now
 
 
@@ -36,7 +34,7 @@ def main():
     new = {}
     check = '--check' in sys.argv
     main_file = subprocess.run(['git', 'show', 'main:slack-router/admin/releases.json'], cwd=ROOT, capture_output=True)
-    shipped = json.loads(main_file.stdout) if main_file.returncode == 0 else {}      # 分享版沒有 main 時就不比
+    shipped = json.loads(main_file.stdout) if main_file.returncode == 0 else {}      # 沒有 main 時就不比
     for os_name, (ver, digest) in current().items():
         known = [d for d, v in shipped.get(os_name, {}).get('digests', {}).items() if v == ver]
         if not check and known and digest not in known:

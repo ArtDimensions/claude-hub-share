@@ -33,7 +33,7 @@ flowchart TB
 | | 電腦上的收信程式 | 雲端 Worker |
 |---|---|---|
 | 要不要裝 | 一定要 | 選用 |
-| 跑在哪裡 | 你的 Windows | 你自己的 Cloudflare 帳號，免費方案就夠 |
+| 跑在哪裡 | 你的 Windows 或 Mac | 你自己的 Cloudflare 帳號，免費方案就夠 |
 | 做什麼 | 檢查名單、送進 session、送出回覆 | 關機時排隊、分給多台電腦、管理頁 |
 | 說明 | [claude-hub-windows](claude-hub-windows/README.md) | [slack-router](slack-router/README.md) |
 
@@ -41,21 +41,33 @@ flowchart TB
 
 ## 安裝：交給你的 Claude
 
-1. 裝 Git，裝完重開 PowerShell：
+1. 裝 Git。
+
+   Windows，在 PowerShell 跑，裝完重開 PowerShell：
 
        winget install Git.Git
 
-2. 下載：
+   Mac，在「終端機」跑，照跳出的視窗按「安裝」：
+
+       xcode-select --install
+
+2. 下載。
+
+   Windows：
 
        git clone https://github.com/ArtDimensions/claude-hub-share C:\Projects\claude-hub
 
-3. 在 `C:\Projects\claude-hub` 開 Claude Code，貼上這句：
+   Mac：
+
+       git clone https://github.com/ArtDimensions/claude-hub-share ~/Projects/claude-hub
+
+3. 在剛下載的 `claude-hub` 資料夾開 Claude Code，貼上這句：
 
        讀 AGENTS.md，照裡面的步驟幫我裝好，能自己做的直接做。
 
-不想裝 Git，也可以在 GitHub 頁面按 Code → Download ZIP，解壓縮到 `C:\Projects\claude-hub`，再做第 3 步。
+不想裝 Git，也可以在 GitHub 頁面按 Code → Download ZIP，解壓縮到同一個位置，再做第 3 步。Mac 還是要做第 1 步，因為需要裡面附的 Python。
 
-中途有幾步一定要你自己操作：建立 Slack App、貼上 token、把機器人加進頻道；要裝雲端的話，還有登入 Cloudflare。**token 只貼在 PowerShell 視窗，不要貼進和 Claude 的對話。**
+中途有幾步一定要你自己操作：建立 Slack App、貼上 token、把機器人加進頻道；要裝雲端的話，還有登入 Cloudflare。**token 只貼在 PowerShell 或終端機視窗，不要貼進和 Claude 的對話。**
 
 裝好之後，平常怎麼收信、回信、換設定，AI 看 [AI操作說明](claude-hub-windows/docs/AI操作說明.md) 就會。
 
@@ -64,17 +76,17 @@ flowchart TB
 - **名單上的人可以從 Slack 指揮你電腦上的 Claude。** 一開始名單只放自己，試順了再加人。哪些事可以直接做、哪些要先問你，寫在專案的 `CLAUDE.md`，有[範本](claude-hub-windows/docs/CLAUDE.md範本.md)。
 - Slack App 和 Cloudflare 都用你自己的帳號，訊息不會經過這個 repo 的作者。
 - 雲端會暫存還沒送達的訊息，送達就刪。它沒有機器人的 token，不能替你發文。
-- 它會在你的電腦上動這些地方：`%USERPROFILE%\.claude-hub`、Claude 的 `settings.json`（加兩支 hook，會先備份）、「啟動」資料夾的捷徑、Windows 認證管理員；裝自動叫醒時，再加一個使用者環境變數。移除方式在 [claude-hub-windows](claude-hub-windows/README.md) 最下面。
+- 它會在你的電腦上動這些地方：使用者資料夾裡的 `.claude-hub`、Claude 的 `settings.json`（加兩支 hook，會先備份）、登入時自動啟動的項目、系統的金鑰庫；裝自動叫醒時，再加一個環境變數。移除方式在 [Windows](claude-hub-windows/README.md) 和 [Mac](claude-hub-windows/docs/Mac.md) 說明的最下面。
 
 ## 測過哪些
 
-| 項目 | 狀況 |
-|---|---|
-| 雲端分流、管理頁、多個機器人 | 在 Windows 11 實際收發過 |
-| 關機後補送 | 在 Windows 11 實際測過 |
-| 自動叫醒 | 在 Windows 11 實際測過，那次從 @ 到送進 session 約 8 秒 |
-| 不裝雲端、直接連 Slack | 只通過自動測試，還沒在 Windows 上實際收發過 |
-| Mac | 這裡沒有 Mac 版 |
+| 項目 | Windows | Mac |
+|---|---|---|
+| 在全新的電腦上安裝、更新、移除 | 測過 | 測過 |
+| 雲端分流、管理頁、多個機器人 | 在 Windows 11 實際收發過 | 還沒用這一版實際收發過 |
+| 關機後補送 | 在 Windows 11 實際測過 | 還沒 |
+| 自動叫醒 | 在 Windows 11 實際測過，那次從 @ 到送進 session 約 8 秒 | 還沒 |
+| 不裝雲端、直接連 Slack | 只通過自動測試 | 只通過自動測試 |
 
 自動叫醒和送信用到 Claude Code 沒有正式公開的介面，Claude Code 改版後可能要跟著修。
 
@@ -85,7 +97,7 @@ flowchart TB
     git pull
     powershell -ExecutionPolicy Bypass -File .\claude-hub-windows\install.ps1
 
-設定、名單、信件紀錄都會保留。想改成自己的版本，在 GitHub 頁面按 Use this template 另開一份。填了自己的帳號設定，建議選 Private。
+Mac 的第二行換成 `bash claude-hub-windows/install.sh`。設定、名單、信件紀錄都會保留。想改成自己的版本，在 GitHub 頁面按 Use this template 另開一份。填了自己的帳號設定，建議選 Private。
 
 ## 授權
 

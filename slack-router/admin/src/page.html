@@ -590,12 +590,15 @@ function edit(c,x){
 // ───────── 電腦 ─────────
 const sheet=(title,kids,foot)=>{fill(el('div',{className:'done'},el('div',{className:'body'},el('h2',{id:'ptitle'},title),kids),el('div',{className:'foot'},foot)));if(!panel.open)panel.showModal();panel.scrollTop=0};
 const closeBtn=t=>el('button',{type:'button',className:'btn',onclick:()=>panel.close()},t);
+let ownMac=null;
 const JOIN={windows:code=>`& "$env:USERPROFILE\\.claude-hub\\venv\\Scripts\\claude-hub.exe" slack cloud join ${location.origin} ${code}`,
-  mac:code=>`~/.claude-hub/slack/venv/bin/python ~/.claude-hub/slack/relay.py cloud-join ${location.origin} ${code}`};
+  mac:code=>`${ownMac?ownMac.join:'~/.claude-hub/venv/bin/claude-hub slack cloud join'} ${location.origin} ${code}`};
 const RULES='不要讀取或顯示任何 token、金鑰。設定、收件匣和金鑰都要保留，不要移除重裝。';
 const updateText=(o,v)=>o==='windows'?`請把這台 Windows 的 claude-hub 更新到 ${v} 版，能自己做的直接做完。\n\n1. 到 claude-hub 的 repo 資料夾（通常是 C:\\Projects\\claude-hub），先看有沒有還沒推上 GitHub 的修改；有的話停下來告訴我。\n2. 切回 main 並 git pull，再執行 powershell -ExecutionPolicy Bypass -File .\\claude-hub-windows\\install.ps1\n3. claude-hub.exe status 顯示 connected 就完成。\n\n${RULES}`
-  :`請把這台 Mac 的 claude-hub 更新到 ${v} 版。\n\n1. 到 claude-hub 的 repo 切回 main 並 git pull。\n2. 照 claude-hub-mac/README.md 更新：先備份，動到正在用的收件程式前先問我。\n\n${RULES}`;
-const installText=code=>`請在這台 Windows 裝 claude-hub，並接上我的雲端。能自己做的直接做，需要我本人操作的再叫我。\n\n1. 下載：gh repo clone ${S.repo} C:\\Projects\\claude-hub（沒有 gh 就用 winget 裝 Git.Git 和 GitHub.cli，請我在瀏覽器登入）。\n2. 讀 claude-hub-windows/README.md，照步驟執行 install.ps1，並登記收件匣。\n3. 請我自己開 PowerShell 執行 claude-hub.exe slack login：第一次問 xapp- 按 Enter 跳過，第二次貼 xoxb- token。\n4. 在背景執行 claude-hub.exe slack cloud join ${location.origin} ${code} ，它會等我按允許才結束。把它印出的比對碼告訴我，我到管理頁核對。邀請碼只能用一次、一小時內有效；過期就跟我要新的一行。\n\n不要讀取或顯示任何 token、金鑰，也不要請我把它們貼在對話裡。`;
+  :!ownMac?`請把這台 Mac 的 claude-hub 更新到 ${v} 版，能自己做的直接做完。\n\n1. 到 claude-hub 的 repo 資料夾（通常是 ~/Projects/claude-hub），先看有沒有還沒推上 GitHub 的修改；有的話停下來告訴我。\n2. 切回 main 並 git pull，再執行 bash claude-hub-windows/install.sh\n3. ~/.claude-hub/venv/bin/claude-hub status 顯示 connected 就完成。\n\n${RULES}`
+  :ownMac.update(v);
+const installText=(o,code)=>o==='mac'?`請在這台 Mac 裝 claude-hub，並接上我的雲端。能自己做的直接做，需要我本人操作的再叫我。\n\n1. 下載：git clone https://github.com/${S.repo} ~/Projects/claude-hub（沒有 git 就跑 xcode-select --install，請我在跳出的視窗按安裝）。\n2. 讀 claude-hub-windows/docs/Mac.md，照步驟執行 install.sh，並登記收件匣。\n3. 請我自己開「終端機」執行 ~/.claude-hub/venv/bin/claude-hub slack login：第一次問 xapp- 按 Enter 跳過，第二次貼 xoxb- token。\n4. 在背景執行 ${JOIN.mac(code)} ，它會等我按允許才結束。把它印出的比對碼告訴我，我到管理頁核對。邀請碼只能用一次、一小時內有效；過期就跟我要新的一行。\n\n不要讀取或顯示任何 token、金鑰，也不要請我把它們貼在對話裡。`
+  :`請在這台 Windows 裝 claude-hub，並接上我的雲端。能自己做的直接做，需要我本人操作的再叫我。\n\n1. 下載：gh repo clone ${S.repo} C:\\Projects\\claude-hub（沒有 gh 就用 winget 裝 Git.Git 和 GitHub.cli，請我在瀏覽器登入）。\n2. 讀 claude-hub-windows/README.md，照步驟執行 install.ps1，並登記收件匣。\n3. 請我自己開 PowerShell 執行 claude-hub.exe slack login：第一次問 xapp- 按 Enter 跳過，第二次貼 xoxb- token。\n4. 在背景執行 claude-hub.exe slack cloud join ${location.origin} ${code} ，它會等我按允許才結束。把它印出的比對碼告訴我，我到管理頁核對。邀請碼只能用一次、一小時內有效；過期就跟我要新的一行。\n\n不要讀取或顯示任何 token、金鑰，也不要請我把它們貼在對話裡。`;
 async function join(){
   let code, until;
   try{const r=await call('machine/invite',{});if(!r.ok)throw new Error(r.error);code=r.code;until=new Date(r.until).toLocaleTimeString('zh-TW',{hour:'2-digit',minute:'2-digit',hour12:false})}catch(e){failed(e);return}
@@ -603,7 +606,7 @@ async function join(){
   sheet('接上電腦',[
     el('div',{},el('h3',{className:'sec',style:'margin-top:0'},'已經裝好 claude-hub'),el('p',{className:'hint'},`在那台電腦跑這一行，這裡就會出現允許的按鈕。${until} 前有效，只能用一次，不要傳給別人。`),
       kinds.map(o=>el('div',{style:'margin-top:12px'},el('div',{className:'small'},OS[o]+(o==='windows'?'（PowerShell）':'（終端機）')),el('div',{className:'copy',style:'margin-top:4px'},el('code',{},JOIN[o](code)),copyBtn(JOIN[o](code)))))),
-    el('div',{},el('h3',{className:'sec',style:'margin-top:0'},'Windows 還沒裝'),el('p',{className:'hint'},'整段貼給那台電腦上的 Claude。'),el('pre',{tabIndex:0},installText(code)),copyBtn(installText(code)))],
+    kinds.filter(o=>o==='windows'||!ownMac).map(o=>el('div',{},el('h3',{className:'sec',style:'margin-top:0'},OS[o]+' 還沒裝'),el('p',{className:'hint'},'整段貼給那台電腦上的 Claude。'),el('pre',{tabIndex:0},installText(o,code)),copyBtn(installText(o,code))))],
     closeBtn('關閉'))}
 function allow(j){
   const name=el('input',{type:'text',id:'m-name',autocomplete:'off',maxLength:40,value:S.machines.some(m=>pcName(m.name)===OS[j.os])?j.label:OS[j.os]});
