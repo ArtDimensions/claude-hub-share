@@ -22,7 +22,7 @@ Claude 用的是你電腦上原本的專案資料夾、記憶和工具，不是�
 ## 分成兩個部分
 
 ```mermaid
-flowchart LR
+flowchart TB
     S["Slack 頻道"] -->|"@ 機器人"| W["雲端 Worker<br>驗證、排隊、分給哪台"]
     W <-->|"電腦主動連出去"| P["電腦上的收信程式<br>檢查名單、送進 session"]
     P --> C["Claude Code session"]
