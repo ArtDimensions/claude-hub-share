@@ -1,0 +1,20 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "claude-hub-admin",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  // 🔒 寫死帳號，避免誤部署到登入者的其他帳號
+  "account_id": "填入你的 Cloudflare account_id",
+  // 🔒 獨立一個 Worker：登入保護會蓋住整個網址，不能跟 Slack 與電腦要連的 slack-router 放在一起
+  // ⚠️ 不要加 assets：加了之後 Worker 拿不到登入者的身分，會全部擋掉
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  "durable_objects": {
+    "bindings": [{ "name": "ROUTER", "class_name": "Router", "script_name": "slack-router" }]
+  },
+  // 接新電腦時，管理頁會請它從這個 repo 安裝
+  "vars": { "REPO": "ArtDimensions/claude-hub-share" },
+  // 可以登入的 email，逗號分隔。放在 secret，不寫進 repo
+  "secrets": { "required": ["ADMIN_EMAILS"] }
+}

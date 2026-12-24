@@ -8,13 +8,15 @@
    送信時再用 session ID 去 ~/.claude/sessions/<pid>.json 查當下的收訊口。
 🎯 只認 session ID、不認資料夾：同一個資料夾可能同時開好幾個 session，只有「目前收件的那一個」會收到。
 """
+import contextlib
 import glob
 import os
 import re
 import threading
 import time
 
-from . import osdep, store
+from . import osdep, store, wake
+from .cloud_link import session_key
 
 MAX_TEXT = 200000
 BATCH_CHARS = 150000       # 多則待送合併成一則，避免觸發 Claude Code 的爆量限制
@@ -38,6 +40,53 @@ def registry_entry(sid):
         if best is None or (d.get('updatedAt') or 0) > (best.get('updatedAt') or 0):
             best = d
     return best
+
+
+def live_sessions(cache={}):   # noqa: B006 —— 故意共用：沒變過的登記卡不用重讀，每兩秒會跑一次
+    """開著的 session：session ID → 登記卡。只算人在用的，背景跑一次就結束的不算。"""
+    seen, out = {}, {}
+    for f in glob.glob(os.path.join(glob.escape(osdep.claude_dir()), 'sessions', '*.json')):
+        try:
+            stamp = os.stat(f).st_mtime_ns
+            old = cache.get(f)
+            seen[f] = old if old and old[0] == stamp else (stamp, store.load_json(f, None, 0))
+        except OSError:
+            continue
+        d = seen[f][1]
+        # 登記卡是 Claude Code 寫的，格式哪天變了就略過那張，不能連累別的
+        text = lambda k: isinstance(d.get(k), str) and d[k]   # noqa: B023,E731
+        if not isinstance(d, dict) or not text('sessionId') or not text('messagingSocketPath') or d.get('kind', 'interactive') != 'interactive':
+            continue
+        when = lambda c: c.get('updatedAt') if isinstance(c.get('updatedAt'), (int, float)) else 0   # noqa: E731
+        best = out.get(d['sessionId'])
+        if (best is None or when(d) > when(best)) and osdep.pid_alive(d.get('pid')):
+            out[d['sessionId']] = d
+    cache.clear()
+    cache.update(seen)
+    return out
+
+
+def waker():
+    """自動叫醒的規則與紀錄（wake.py，與 Mac 同一份）。"""
+    return wake.Wake(store.path('wake.json'))
+
+
+def sleeping():
+    """負責收信、但沒開著的 session。🔒 只有這些可以叫醒。"""
+    reg = store.registry()
+    return {store.current_session(store.inbox(n, reg)) for n in reg['inboxes']} - {None} - set(live_sessions())
+
+
+def wake_receiver(name):
+    """剛有信進了這個收件匣；收信的 session 沒開就請 App 打開它。"""
+    sid = store.current_session(store.inbox(name))
+    if sid in sleeping():
+        waker().ask(sid)
+
+
+def wake_state(sid):
+    """'waking'、'failed' 或 None（開著，或沒叫過）。"""
+    return waker().state(sid) if sid and sid not in live_sessions() else None
 
 
 class Inbox:
@@ -205,7 +254,8 @@ class Inbox:
     def status(self):
         _, _, entry, reason = self.resolve(self.current)
         return {'ok': True, 'current': self.current, 'currentName': (entry or {}).get('name'),
-                'reachable': reason is None, 'reason': reason, 'pending': len(self.msgs)}
+                'key': session_key(self.current) if self.current else None, 'reachable': reason is None, 'reason': reason, 'pending': len(self.msgs),
+                'wake': wake_state(self.current)}
 
 
 class Hub:
@@ -215,6 +265,8 @@ class Hub:
         self.lock = threading.RLock()   # 🔧 Slack 執行緒與主迴圈都會進來
         self.boxes, self.stamp = {}, None
         self.stopping = False
+        self.lobby = store.load_json(store.SESSIONS(), {}) or {}
+        self.on_change, self.last_seen = lambda: None, None     # session 開了、關了、改名時叫一聲
         self.reload()
 
     def reload(self):
@@ -259,15 +311,18 @@ class Hub:
             return {'ok': True}
         if cmd == 'hello':
             return {'ok': True, 'pid': os.getpid(), 'inboxes': sorted(self.boxes)}
+        if cmd == 'seen':
+            self.remember(req)
+            return {'ok': True}
+        if cmd == 'register':
+            return self._register(req)
         box = self.box(req.get('inbox'))
         if cmd == 'send':
             return box.send(req.get('from'), req.get('text'))
         if cmd == 'status':
             return box.status()
-        if cmd in ('register', 'ping', 'handover') and req.get('token'):
+        if cmd in ('ping', 'handover') and req.get('token'):
             box.register(req.get('sessionId'), req.get('token'), req.get('socket'), req.get('cwd'), req.get('source'))
-        if cmd == 'register':
-            return {'ok': True, 'current': box.current}
         if cmd == 'handover':
             old, reason = box.handover(req.get('sessionId'))
             return {'ok': True, 'previous': old, 'heldBecause': reason, 'pending': len(box.msgs)}
@@ -276,13 +331,99 @@ class Hub:
             return {'ok': reason is None, 'error': reason}
         raise ValueError('不認得的指令：%s' % cmd)
 
+    def _register(self, req):
+        """inbox＝資料夾對應的收件匣（可能沒有）；also＝這個 session 本來就在收的。一個出錯不影響其他的。
+        🔒 also 只更新通行碼：現在不是它在收的一律跳過，不會因此接手。"""
+        try:
+            self.remember(req)
+        except Exception as e:   # noqa: BLE001 —— 管理頁暫時指定不到而已，不能擋住收件匣登記
+            store.log('記不住 session 通行碼：%r' % e)
+        folder, sid, problems = req.get('inbox'), req.get('sessionId'), []
+        for name in dict.fromkeys(([folder] if folder else []) + list(req.get('also') or [])):
+            try:
+                box = self.box(name)
+                if name == folder or box.current == sid:
+                    box.register(sid, req.get('token'), req.get('socket'), req.get('cwd'), req.get('source'))
+            except Exception as e:   # noqa: BLE001
+                store.log('[%s] 登記失敗：%s' % (name, e))
+                problems.append('%s：%s' % (name, e))
+        return {'ok': not problems, 'error': '；'.join(problems) or None}
+
+    # ───────── 管理頁要看、要指定的 session ─────────
+    def remember(self, req):
+        """記下這個 session 的通行碼，之後從管理頁指定時才送得進去。"""
+        sid, token, sock = req.get('sessionId'), req.get('token'), req.get('socket')
+        if not (sid and token and sock):
+            return
+        old = self.lobby.get(sid) or {}
+        if (old.get('token'), old.get('socket')) == (token, sock):
+            return
+        self.lobby[sid] = {'token': token, 'socket': sock, 'cwd': req.get('cwd'), 'at_epoch': time.time()}
+        live = live_sessions()
+        for s in [s for s, t in self.lobby.items() if s != sid and s not in live and time.time() - t.get('at_epoch', 0) > 86400]:
+            del self.lobby[s]
+        store.save_json(store.SESSIONS(), self.lobby)
+        self.on_change()
+
+    def _pass(self, sid, entry):
+        """送得進這個 session 的通行碼；收訊口換過就不算（見 Inbox.resolve）。"""
+        for t in [self.lobby.get(sid)] + [b.tokens.get(sid) for b in self.boxes.values()]:
+            if t and t.get('socket') == entry.get('messagingSocketPath'):
+                return t
+        return None
+
+    def sessions(self):
+        """給管理頁的清單。🔒 只有代號、名稱、能不能指定；不含 session ID、路徑與內容。"""
+        with self.lock:
+            return sorted(({'key': session_key(sid), 'name': str(d.get('name') or '沒有名字'), 'ready': self._pass(sid, d) is not None}
+                           for sid, d in live_sessions().items()), key=lambda s: (s['name'], s['key']))
+
+    def receive(self, key):
+        """管理頁把這個 session 指定給頻道 → 它用的收件匣名稱。
+
+        🎯 已經在收某個收件匣就沿用；沒有就建一個只屬於它的，不去換掉資料夾收件匣的人：
+           那個收件匣可能還有別的頻道，使用者只想動一個頻道。不綁資料夾，session 重開時靠 session ID 接回來。
+        """
+        with self.lock:
+            self.reload()
+            sid, entry = next(((s, d) for s, d in live_sessions().items() if session_key(s) == key), (None, None))
+            if not sid:
+                raise ValueError('這個 session 剛剛關掉了')
+            tok = self._pass(sid, entry)
+            if not tok:
+                raise ValueError('這個 session 還沒登記，先在那裡傳一句話')
+            name = next((n for n in sorted(self.boxes) if self.boxes[n].current == sid), None)
+            if not name:
+                with osdep.file_lock(store.INBOXES() + '.lock'):
+                    reg = store.registry()
+                    base = name = 's-' + key[:8]
+                    n = 1
+                    # 已經交接給別人，或移除過、資料夾還在（裡面可能有沒送的舊信）：換一個名字
+                    while name in reg['inboxes'] or os.path.exists(store.path('data', name)):
+                        n += 1
+                        name = '%s-%d' % (base, n)
+                    reg['inboxes'][name] = {'label': str(entry.get('name') or name), 'folders': [], 'auto': True}
+                    store.save_json(store.INBOXES(), reg)
+                self.stamp = None
+            box = self.box(name)
+            box.register(sid, tok['token'], tok['socket'], tok.get('cwd'), 'board')
+            if box.current != sid:                           # 以前同名的收件匣留下的紀錄
+                box.handover(sid)
+            return name
+
     def scan_late_registers(self):
         """常駐程式沒開時，hook 會把登記留成檔案；開起來後補登記並刪掉（裡面有通行碼）。"""
-        for p in glob.glob(os.path.join(glob.escape(store.path('register')), '*.json')):
+        def age(p):
+            try:
+                return os.path.getmtime(p)
+            except OSError:
+                return 0
+        # 舊的先補：同一個 session 可能留了兩份，最後要留下最新的通行碼
+        for p in sorted(glob.glob(os.path.join(glob.escape(store.path('register')), '*.json')), key=age):
             try:
                 self.handle(store.load_json(p, {}) or {})
-            except (ValueError, OSError) as e:
-                store.log('補登記失敗：%s' % e)
+            except Exception as e:   # noqa: BLE001 —— 一份壞檔不能卡住後面的補登記與送信
+                store.log('補登記失敗：%r' % e)
             try:
                 os.remove(p)
             except OSError:
@@ -291,6 +432,15 @@ class Hub:
     def tick(self):
         self.reload()
         self.scan_late_registers()
+        with contextlib.suppress(Exception):   # 只影響叫醒的記錄，不能擋住下面的清單與送信
+            waker().settle(set(live_sessions()))
+        try:
+            now = (self.sessions(), {n: wake_state(b.current) for n, b in self.boxes.items()})
+            if now != self.last_seen:
+                self.last_seen = now
+                self.on_change()
+        except Exception as e:   # noqa: BLE001 —— 清單只是給管理頁看的，不能擋住下面的送信
+            store.log('列不出 session：%r' % e)
         with self.lock:
             for box in self.boxes.values():
                 try:

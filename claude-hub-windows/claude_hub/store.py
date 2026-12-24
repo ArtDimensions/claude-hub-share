@@ -3,6 +3,7 @@
 🏗️ 對應 Mac 版的 ~/.claude-hub/hub.py；用量閘門與未結案討論串的判斷邏輯與 Mac 版相同。
 資料夾（預設 %USERPROFILE%\\.claude-hub）：
    inboxes.json   收件匣登記表：名稱 → 顯示名稱、哪些資料夾的 session 可以收
+   sessions.json  開過的 session 的通行碼；從管理頁指定 session 時要用
    slack.json     頻道登記表：頻道 ID → 收件匣、名單、開關、用量門檻
    data/<收件匣>/  mailbox.jsonl（信件與送達紀錄）、current.json（目前收件 session）、tokens.json、未結案討論串
    control.json   常駐程式目前的埠與密鑰（每次啟動換新）
@@ -33,6 +34,11 @@ def SLACK():
     return path('slack.json')
 
 
+def SESSIONS():
+    """這台所有 session 的通行碼。🔒 跟各收件匣的 tokens.json 一樣只留在本機。"""
+    return path('sessions.json')
+
+
 def USAGE():
     return path('usage.json')
 
@@ -45,13 +51,13 @@ def LOG():
     return path('hub.log')
 
 
-def load_json(p, default=None):
+def load_json(p, default=None, seconds=2.0):
     """🔧 utf-8-sig：Windows 記事本存檔可能加 BOM。檔案不存在或格式壞掉回 default；被別人鎖住則稍等再讀。"""
     def read():
         with open(p, encoding='utf-8-sig') as f:
             return json.load(f)
     try:
-        return osdep.retry_permission(read)
+        return osdep.retry_permission(read, seconds)
     except (FileNotFoundError, ValueError):
         return default
 
@@ -125,8 +131,32 @@ def inbox_for_cwd(cwd, reg=None):
     return best
 
 
-def current_session(box):
-    return (load_json(os.path.join(box['home'], 'current.json'), {}) or {}).get('sessionId')
+def current_session(box, seconds=2.0):
+    return (load_json(os.path.join(box['home'], 'current.json'), {}, seconds) or {}).get('sessionId')
+
+
+def inboxes_of_session(sid, reg=None):
+    """這個 session 正在收哪些收件匣，不管它開在哪個資料夾。
+
+    🎯 handover 可以在任何資料夾跑，所以「誰在收信」只能問 current.json。只用資料夾判斷的話，
+       收件 session 重開後不會重新登記，信會一直排隊。
+    🔧 每個 Claude session 開機和每輪結束都會跑：全部加起來最多等半秒，一個收件匣讀不到也不能拖累其他的。
+    """
+    out, deadline = [], time.time() + 0.5
+    for name in (reg or registry())['inboxes'] if sid else ():
+        try:
+            if current_session({'home': path('data', name)}, max(0, deadline - time.time())) == sid:
+                out.append(name)
+        except Exception as e:   # noqa: BLE001
+            log('[%s] 讀不到目前的收件 session：%s' % (name, type(e).__name__))
+    return out
+
+
+def inbox_here(cwd, sid):
+    """指令沒寫收件匣時用哪個：資料夾對得到的優先；對不到就用這個 session 正在收的那個（剛好一個才算）。"""
+    reg = registry()
+    mine = inboxes_of_session(sid, reg)
+    return inbox_for_cwd(cwd, reg) or (mine[0] if len(mine) == 1 else None)
 
 
 # ───────────────────────── 用量閘門 ─────────────────────────
@@ -351,7 +381,7 @@ def stop_decision(box, session_id, transcript_path, stop_hook_active, now=None):
                  [describe_thread(t, now) for t in must[len(unanswered):]]
     lines += ['', '該回的就在原串回（claude-hub reply <頻道>:<串> --done 或 --open "還欠什麼"）；'
               '不用回的（對方只是確認或告知）、或還不能回的（還在等實作、預覽還沒驗），不發訊息直接標記：'
-              'claude-hub mark <頻道>:<串> --done "為什麼不用回" 或 --open "還欠什麼"。']
+              'claude-hub mark %s <頻道>:<串> --done "為什麼不用回" 或 --open "還欠什麼"。' % box['name']]
     reason = '\n'.join(lines)
     if stop_hook_active:
         # 🔧 已經被擋過一次還是要結束：不再擋（避免迴圈），改成只在畫面上提醒

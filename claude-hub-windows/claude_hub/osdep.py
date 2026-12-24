@@ -106,7 +106,7 @@ def pid_alive(pid):
         pid = int(pid)
     except (TypeError, ValueError):
         return False
-    if pid <= 0:
+    if not 0 < pid < 2 ** 31:            # 超過系統上限會丟例外，不是「沒在跑」
         return False
     if not IS_WIN:
         try:

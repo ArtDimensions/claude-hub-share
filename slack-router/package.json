@@ -4,8 +4,9 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
-    "check": "wrangler types && tsc --noEmit",
-    "deploy": "wrangler deploy"
+    "check": "wrangler types && tsc --noEmit && wrangler types admin/worker-configuration.d.ts -c admin/wrangler.jsonc && tsc --noEmit -p admin",
+    "deploy": "wrangler deploy",
+    "deploy:admin": "wrangler deploy -c admin/wrangler.jsonc"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

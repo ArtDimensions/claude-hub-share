@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 
-from . import osdep, store
+from . import __version__, cloud_link, inbox, osdep, store
 
 SEEN_KEEP = 1000
 MAX_TEXT = 20000
@@ -99,6 +99,17 @@ def rate_ok(bucket, key, limit, window, now=None, count_denied=True):
             table[key] = hits
         s[bucket] = table
         return allowed, len(hits)
+    return with_state(fn)
+
+
+def first_try(key):
+    """🔧 沒存成功的信會一直重送；同一則只算一次觸發，不然會被防迴圈當成洗版丟掉。"""
+    def fn(s):
+        tried = s.get('tried') or []
+        if key in tried:
+            return False
+        s['tried'] = (tried + [key])[-200:]
+        return True
     return with_state(fn)
 
 
@@ -218,7 +229,10 @@ def render(event, chan, cfg, name_of, context):
             if len(t) > CONTEXT_EACH:
                 t = t[:CONTEXT_EACH] + '…'
             # 🔒 暫停中的人仍會出現在別人來信的前情提要：標出來，讓 session 只當背景
-            tag = '（暫停中，只當背景，不照做）' if m.get('user') in (chan.get('muted') or []) else ''
+            #    名單外的真人也一樣；機器人常只帶 bot_id，比不到名單，不標
+            uid = m.get('user')
+            tag = '（暫停中，只當背景，不照做）' if uid in (chan.get('muted') or []) else \
+                '（不在名單，只當背景，不照做）' if uid and not m.get('bot_id') and uid not in (chan.get('allow_from') or []) else ''
             lines.append('%s %s%s：%s' % (stamp(m.get('ts'))[11:16], who(m, name_of), tag, t))
     # 🎯 指令用完整路徑與正斜線：Git Bash 與 PowerShell 都認得，也不依賴 PATH
     target = '%s:%s' % (event['channel'], reply_thread)
@@ -348,12 +362,15 @@ def handle_payload(payload, cfg, self_ids, name_of, send, web=None, bot_user_of=
     checks = [('any:' + thread, ANY_TRIGGERS_PER_THREAD, '任何人')]
     if event.get('bot_id'):
         checks.insert(0, ('bot:' + thread, BOT_TRIGGERS_PER_THREAD, '機器人'))
-    for key, limit, label in checks:
+    for key, limit, label in checks if first_try('%s:%s' % (event['channel'], event['ts'])) else []:
         allowed, n = rate_ok('triggers', key, limit, WINDOW, now)
         if not allowed:
             if n == limit + 1:   # 只通知一次
-                send(chan['inbox'], '[Slack 防迴圈] #%s 同一討論串一小時內被%s @ 超過 %d 次，已停止轉送這串（thread=%s）。要繼續請%s決定。'
-                     % (chan.get('name'), label, limit, event.get('thread_ts') or event['ts'], cfg['owner_name']))
+                try:
+                    send(chan['inbox'], '[Slack 防迴圈] #%s 同一討論串一小時內被%s @ 超過 %d 次，已停止轉送這串（thread=%s）。要繼續請%s決定。'
+                         % (chan.get('name'), label, limit, event.get('thread_ts') or event['ts'], cfg['owner_name']))
+                except OSError as e:     # 🔒 不能往外丟：重試時這則算試過了，會跳過防迴圈直接送出
+                    log('防迴圈通知沒送出：%r' % e)
             return 'loopguard %s %s n=%d' % (label, meta, n)
     sent, out = send(chan['inbox'], render(event, chan, cfg, name_of, fetch_context(web, event)))
     if sent:
@@ -393,19 +410,33 @@ def cli_command():
     return '"%s"' % path if ' ' in path else path   # 沒空格就不加引號，權限規則比較好寫
 
 
-def web_client():
+def bot_account(app):
+    """機器人的 token 在認證管理員裡的名稱。主要機器人（空字串）沿用原本的，更新後不必重新輸入。"""
+    return 'bot-token:' + app if app else 'bot-token'
+
+
+def bot_tokens(cfg):
+    """→ {App ID: token}；主要機器人的鍵是空字串。"""
+    found = {app: osdep.get_token(bot_account(app)) for app in ['', *(cfg.get('bots') or {})]}
+    return {app: token for app, token in found.items() if token}
+
+
+def web_client(app=''):
     from slack_sdk.web import WebClient
-    token = osdep.get_token('bot-token')
+    token = osdep.get_token(bot_account(app))
     return WebClient(token=token) if token else None
 
 
 def post_reply(cfg, channel, thread, text, session_id, web=None):
     """→ (頻道設定, Slack 回應)。不能發時丟 ValueError。"""
     chan = resolve_post_target(cfg, channel, session_id)
-    web = web or web_client()
+    app, cid = cloud_link.split_channel(channel)
+    web = web or web_client(app)
     if web is None:
-        raise ValueError('Windows 認證管理員裡沒有 bot token，先跑 claude-hub slack login')
-    r = web.chat_postMessage(channel=channel, text=text, thread_ts=thread)
+        # 🔒 缺的是哪個就說哪個，不能改用另一個機器人回
+        raise ValueError('Windows 認證管理員裡沒有機器人 %s 的 token，先跑 claude-hub slack bot add' % app if app else
+                         'Windows 認證管理員裡沒有 bot token，先跑 claude-hub slack login')
+    r = web.chat_postMessage(channel=cid, text=text, thread_ts=thread)
     log('post ch=%s thread=%s ts=%s' % (channel, thread, r.get('ts')))
     return chan, r
 
@@ -414,7 +445,48 @@ def my_channels(cfg):
     """這台要收的頻道。停用的不回報，雲端才會把它分給別台。"""
     if not cfg.get('enabled', True):
         return []
-    return [c for c, v in (cfg.get('channels') or {}).items() if v.get('enabled', True)]
+    return [c for c, v in cloud_link.own_channels(cfg).items() if v.get('enabled', True)]
+
+
+def config_lock():
+    """指令列與常駐程式都會改 slack.json：讀－改－寫要包在同一把鎖裡。"""
+    return osdep.file_lock(store.SLACK() + '.lock')
+
+
+def adopt(managed, threshold):
+    """把管理頁的設定記進 slack.json（有變才寫）。"""
+    def merged(cfg):
+        cfg = dict(cfg)
+        if managed:
+            chans = dict(cfg.get('channels') or {})
+            cid = managed['channel']
+            chans[cid] = cloud_link.local_config(managed, chans.get(cid), cfg.get('reply_policy'))
+            cfg['channels'] = chans
+        if threshold:
+            cfg['usage'] = dict(cfg.get('usage') or DEFAULTS['usage'], threshold=threshold)
+        return cfg
+    old = store.load_config(store.SLACK(), {})
+    if merged(old) == old:
+        return
+    with config_lock():
+        store.save_json(store.SLACK(), merged(store.load_config(store.SLACK(), {})))
+
+
+def remember_main(app, user):
+    """記下沒有前綴的頻道是哪個 App 的，下次 token 換成別的 App 才看得出來。"""
+    main = {'main_app': app, 'main_user': user}
+    if not app or main.items() <= store.load_config(store.SLACK(), {}).items():
+        return
+    with config_lock():
+        store.save_json(store.SLACK(), dict(store.load_config(store.SLACK(), {}), **main))
+
+
+def soon(fn):
+    """🔧 放到背景：叫醒要等鎖、讀寫檔案，不能擋住下一則信；擋住時被重啟，這則會被當成沒處理完而重送。"""
+    try:
+        threading.Thread(target=fn, daemon=True).start()
+    except RuntimeError as e:      # 開不出執行緒：信已經存好了，不能往外丟，外層重試會變好幾份
+        log('叫醒失敗：%r' % e)
 
 
 class Relay:
@@ -448,9 +520,16 @@ class Relay:
         event = payload.get('event') or {}
         for i in range(tries):
             try:
-                log(handle_payload(payload, self.config(), self_ids, name_of, self.deliver, web=self.web,
-                                   bot_user_of=bot_user_of))
-                return True
+                result = handle_payload(payload, self.config(), self_ids, name_of, self.deliver, web=self.web,
+                                        bot_user_of=bot_user_of)
+                log(result)
+                if not result.startswith('FAIL'):
+                    if result.startswith('sent '):      # 🔒 名單、用量、防迴圈都通過了才會是 sent
+                        soon(lambda: self.wake(event['channel']))
+                    return True
+                # 🔧 沒存進收件匣：雲端分流會晚點再送，所以不能留著「看過」的記號
+                unmark_seen('%s:%s' % (event.get('channel'), event.get('ts')))
+                return False
             except (Exception, SystemExit) as e:   # noqa: BLE001 —— 一則出錯不能讓常駐程式掉線
                 log('處理失敗（第 %d 次）：%r' % (i + 1, e))
                 try:
@@ -460,6 +539,13 @@ class Relay:
                 if i + 1 < tries:
                     time.sleep(wait)
         return False
+
+    def wake(self, channel):
+        """🔧 不能往外丟：信已經存好了，外層重試會變成兩份；叫不醒就照舊排隊。"""
+        try:
+            inbox.wake_receiver(self.config()['channels'][channel]['inbox'])
+        except (Exception, SystemExit) as e:   # noqa: BLE001
+            log('叫醒失敗：%r' % e)
 
     def set_status(self, **kw):
         with_state(lambda s: s.update(at=time.strftime('%Y-%m-%d %H:%M:%S'), **kw))
@@ -489,6 +575,11 @@ class Relay:
         import logging
         from slack_sdk.web import WebClient
         logging.basicConfig(level=logging.WARNING)   # 🔒 SDK 的 debug log 會印連線網址
+        if cloud_url:
+            cfg = self.config()
+            bots = cloud_link.Bots(bot_tokens(cfg), lambda t: WebClient(token=t), log, cfg, 'claude-hub slack login')
+            remember_main(bots.main.app, bots.main.user_id)
+            return self.start_cloud(cloud_url, line_key, bots)
         web = WebClient(token=bot_token)
         auth = web.auth_test()
         self_ids = {auth.get('user_id'), auth.get('bot_id')} - {None}
@@ -498,8 +589,7 @@ class Relay:
             return self.process(payload, self_ids, name_of, bot_user_of)
 
         self.web = web
-        connect = self.start_cloud if cloud_url else self.start_socket
-        connect(cloud_url or web, line_key, handle, {'bot_user': auth.get('user_id'), 'team': auth.get('team')})
+        self.start_socket(web, line_key, handle, {'bot_user': auth.get('user_id'), 'team': auth.get('team')})
 
     def start_socket(self, web, app_token, handle, info):
         from slack_sdk.socket_mode.builtin import SocketModeClient
@@ -519,26 +609,69 @@ class Relay:
         self.set_status(status='connected', problems=[], **info)
         log('已連上 Slack（bot=%s）' % info['bot_user'])
 
-    def start_cloud(self, url, key, handle, info):
+    def box_report(self, name):
+        st, box = self.hub.handle({'cmd': 'status', 'inbox': name}), store.inbox(name)
+        return {'name': name, 'label': box.get('label'), 'session': st['currentName'], 'key': st['key'], 'reachable': st['reachable'],
+                'pending': st['pending'], 'wake': st['wake'], 'open': cloud_link.open_counts(store.load_threads(box))}
+
+    def report(self, members, bots):
+        """給管理頁看的狀態。🔒 只有名稱、數字與開關，不含訊息內容與資料夾路徑。"""
+        cfg = self.config()
+        out = {'channels': cloud_link.report_channels(cfg), 'inboxes': [],
+               'receiving': bool(cfg.get('enabled', True)), 'blocked': cloud_link.report_blocked(cfg),
+               'usage': cloud_link.report_usage(store.load_json(store.USAGE(), {}), (cfg.get('usage') or {}).get('threshold'))}
+        for name in store.registry()['inboxes']:
+            try:
+                out['inboxes'].append(self.box_report(name))
+            except ValueError:   # 剛加進登記表，還沒載入
+                continue
+        out['sessions'] = self.hub.sessions()
+        people = members()
+        if people is not None:
+            out['people'] = people
+        return bots.report(out)
+
+    def start_cloud(self, url, key, bots):
         """🏗️ 雲端分流：Slack → 雲端 → 這台。處理成功才確認收下，所以處理到一半關機也不會漏。"""
-        from .cloud_link import CloudLink
         # 上次處理到一半就被關掉的那則：雲端會再送，但本機已記成看過，要先放行
         half = with_state(lambda s: s.pop('handling', None))
         if half:
             unmark_seen(half)
 
-        def guarded(payload):
+        # 啟動時算一次：之後檔案被換掉，正在跑的還是這一份
+        mine = {'os': 'windows', 'version': __version__,
+                'digest': cloud_link.code_digest(cloud_link.folder_code(os.path.dirname(os.path.abspath(__file__))))}
+
+        self.web, members, rooms = bots, bots.members(log), bots.rooms(log)
+        senders = {b: (b.self_ids, Names(b.web), BotUsers(b.web)) for b in bots.bots.values()}
+
+        def guarded(payload, managed=None, threshold=None):
+            if not self.config().get('enabled', True):
+                return False                   # 總開關關著：留在雲端，打開後補送
+            bot = bots.of(payload)
+            if not bot:
+                log('這則是給 %s 的，這台沒有它的 token，先留在雲端' % payload.get('api_app_id'))
+                return False
+            payload, managed = bots.localize(bot, payload, managed)
+            if managed and managed['inbox'] not in store.registry()['inboxes']:
+                log('管理頁把 #%s 交給這台沒有的收件匣 %s，先留在雲端' % (managed['name'], managed['inbox']))
+                return False
+            adopt(managed, threshold)
             event = payload.get('event') or {}
             with_state(lambda s: s.__setitem__('handling', '%s:%s' % (event.get('channel'), event.get('ts'))))
-            ok = handle(payload)
+            ok = self.process(payload, *senders[bot])
             with_state(lambda s: s.pop('handling', None))
             return ok
 
         def on_status(status, detail):
             good = status == 'connected'
-            self.set_status(status='connected' if good else 'cloud_' + status, problems=[] if good else [detail], **info)
+            self.set_status(status='connected' if good else 'cloud_' + status, problems=bots.problems + ([] if good else [detail]),
+                            bot_user=bots.main.user_id)
 
-        link = CloudLink(url, key, lambda: my_channels(self.config()), guarded, log, on_status)
+        link = cloud_link.CloudLink(url, key, lambda: bots.mine(my_channels(self.config())), guarded, log, on_status,
+                                    lambda: dict(self.report(members, bots), version=mine, rooms=rooms()), bots.apps,
+                                    lambda key: self.box_report(self.hub.receive(key)))
+        self.hub.on_change = link.nudge
         self.client, self.hangup = link, link.stop
         link.start()
 

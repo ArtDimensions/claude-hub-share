@@ -16,7 +16,8 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Router"] }],
   "secrets": { "required": ["SLACK_SIGNING_SECRET"] },
   "vars": {
-    // 電腦名稱 → 該台金鑰的 SHA-256。金鑰本身只留在那台電腦；拿掉一行就是撤銷那台。
+    // 電腦名稱 → 該台金鑰的 SHA-256。金鑰本身只留在那台電腦。
+    // 拿掉一行就是撤銷那台；在管理頁移除過或換過金鑰的，以管理頁為準。
     "MACHINES": {},
     // 沒人領的訊息最多留幾天
     "RETENTION_DAYS": "7",

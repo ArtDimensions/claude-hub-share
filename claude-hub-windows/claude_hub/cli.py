@@ -4,15 +4,18 @@
   claude-hub inbox add <收件匣> --folder "<專案資料夾>" [--label "顯示名稱"]
   claude-hub inbox remove <收件匣>
   claude-hub slack login                         輸入 Slack 的兩把 token，存進 Windows 認證管理員
+  claude-hub slack bot [add | remove <App ID>]   這台要用的其他機器人（要用雲端分流）；不帶參數就列出來
   claude-hub slack logout                        從認證管理員移除
   claude-hub slack channel add <頻道ID> --name <頻道名> --inbox <收件匣> --allow <使用者ID>[,<使用者ID>…] [--policy "…"]
   claude-hub slack channel remove|on|off <頻道ID>
   claude-hub slack on|off                        Slack 收件總開關
   claude-hub slack mute|unmute <頻道ID> <使用者ID>
   claude-hub slack threshold <百分比>            週用量到這個數字就先擋 Slack
+  claude-hub slack cloud join <管理頁網址> <邀請碼>   申請接上雲端，等管理頁允許後自動改由雲端收信
   claude-hub slack cloud key                     產生這台電腦的雲端金鑰，印出要交給雲端的識別碼
   claude-hub slack cloud on <wss://…/connect>    改由雲端分流收信
   claude-hub slack cloud off                     改回直接連 Slack
+  claude-hub board …                             看與改管理頁的內容（給 AI 用）；claude-hub board help 看用法
 日常
   claude-hub status                              常駐程式、Slack 連線、每個收件匣與頻道的狀態
   claude-hub handover [收件匣]                   （在 Claude session 裡跑）由這個 session 收件
@@ -26,6 +29,7 @@
   claude-hub start|stop                          在背景啟動／停止
   claude-hub install-hooks|uninstall-hooks
   claude-hub usage | usage-write --percent N --resets-at ISO
+  claude-hub wake-claim | wake-done <編號> ok|failed   （叫醒外掛用）
 """
 import datetime
 import json
@@ -34,14 +38,14 @@ import subprocess
 import sys
 import time
 
-from . import __version__, control, hooks, osdep, relay, store
+from . import __version__, cloud_link, control, hooks, inbox, osdep, relay, store
 from .inbox import NAME_RE, Hub, registry_entry
 
 TICK = 2.0
 
 
 def say(*lines):
-    print('\n'.join(str(x) for x in lines))
+    print('\n'.join(str(x) for x in lines), flush=True)   # 給 Claude 跑時輸出接到管道，不能等結束才吐
 
 
 def fail(msg, code=2):
@@ -195,25 +199,35 @@ def session_env():
 
 
 def hook_register():
-    """SessionStart：依 session 的資料夾登記到對應收件匣。🔒 永遠回 0，出錯不能擋住 session 開機。"""
+    """SessionStart：登記到這個資料夾的收件匣，以及這個 session 本來就在收的收件匣（它可能開在別的資料夾）。
+    🔒 永遠回 0，出錯不能擋住 session 開機。"""
     try:
         data = json.loads(sys.stdin.read() or '{}')
         cwd = data.get('cwd') or os.getcwd()
-        name = store.inbox_for_cwd(cwd)
-        if not name:
+        req = dict(session_env(), cmd='register', cwd=cwd, source=data.get('source') or 'hook')
+        sid = req['sessionId'] = data.get('session_id') or req['sessionId']
+        if not (sid and req['token'] and req['socket']):
             return 0
-        req = dict(session_env(), cmd='register', inbox=name, cwd=cwd, source=data.get('source') or 'hook')
-        req['sessionId'] = data.get('session_id') or req['sessionId']
-        if not (req['sessionId'] and req['token'] and req['socket']):
+        folder, mine = store.inbox_for_cwd(cwd), store.inboxes_of_session(sid)
+        if not (folder or mine):
+            introduce(req)
             return 0
+        req.update(inbox=folder, also=mine)      # 🔧 一次送完：hook 只有 10 秒，不能一個一個等
         try:
-            control.call(req, timeout=4)
-        except OSError:
-            # 常駐程式沒開：留一份等它開起來補登記
-            store.save_json(store.path('register', '%s-%s.json' % (name, req['sessionId'])), req)
-        box = store.inbox(name)
-        threads = list(store.load_threads(box).values())
-        if threads and store.current_session(box) == req['sessionId']:
+            done = control.call(req, timeout=4).get('ok')
+        except (OSError, ValueError):
+            done = False
+        if not done:
+            # 常駐程式沒開，或它存檔失敗：留一份讓它補登記
+            store.save_json(store.path('register', '%s-%s.json' % (folder or mine[0], sid)), req)
+        for name in store.inboxes_of_session(sid):      # 重讀：剛才可能成了第一個接手的
+            try:
+                threads = list(store.load_threads(store.inbox(name)).values())
+            except OSError as e:      # 一個讀不到，其他的照樣列
+                store.log('[%s] 讀不到未結案清單：%s' % (name, type(e).__name__))
+                continue
+            if not threads:
+                continue
             say('Slack 收件匣 %s 還有 %d 串未結案（回覆時帶 --done 結案，或 --open "還欠什麼"）：' % (name, len(threads)),
                 *[store.describe_thread(t) for t in threads])
     except (Exception, SystemExit) as e:   # noqa: BLE001
@@ -221,28 +235,49 @@ def hook_register():
     return 0
 
 
+def introduce(req, timeout=2):
+    """讓常駐程式認得這個 session，管理頁才能指定它。沒開就算了：下一輪結束時會再報一次。"""
+    try:
+        if req.get('sessionId') and req.get('token') and req.get('socket'):
+            control.call(dict(req, cmd='seen'), timeout=timeout)
+    except (OSError, ValueError):
+        pass
+
+
 def hook_stop():
     """Stop：收件 session 還有該回沒回的串就擋下。🔒 任何錯誤都放行，hook 壞掉不能讓 session 結束不了。"""
     try:
         data = json.loads(sys.stdin.read() or '{}')
-        name = store.inbox_for_cwd(data.get('cwd') or os.getcwd())
-        if not name:
-            return 0
-        reason, notice = store.stop_decision(store.inbox(name), data.get('session_id'), data.get('transcript_path'),
-                                             bool(data.get('stop_hook_active')))
+        reasons, notices = [], []
+        # 🔧 更新前就開著的 session 沒有登記過，在這裡補上
+        introduce(dict(session_env(), sessionId=data.get('session_id'), cwd=data.get('cwd')), 1)
+        for name in store.inboxes_of_session(data.get('session_id')):
+            try:
+                reason, notice = store.stop_decision(store.inbox(name), data.get('session_id'), data.get('transcript_path'),
+                                                     bool(data.get('stop_hook_active')))
+            except (Exception, SystemExit) as e:   # noqa: BLE001 —— 一個收件匣壞掉，其他的照樣提醒
+                store.log('[%s] hook-stop 失敗：%r' % (name, e))
+                continue
+            reasons += [reason] if reason else []
+            notices += [notice] if notice else []
     except (Exception, SystemExit) as e:   # noqa: BLE001
         store.log('hook-stop 失敗：%r' % e)
         return 0
-    if reason:
-        say(json.dumps({'decision': 'block', 'reason': reason}, ensure_ascii=False))
-    elif notice:
-        say(json.dumps({'systemMessage': notice}, ensure_ascii=False))
+    if reasons:
+        say(json.dumps({'decision': 'block', 'reason': '\n\n'.join(reasons)}, ensure_ascii=False))
+    elif notices:
+        say(json.dumps({'systemMessage': '\n'.join(notices)}, ensure_ascii=False))
     return 0
 
 
 # ───────────────────────── 設定 ─────────────────────────
 
 def cmd_inbox(args):
+    with osdep.file_lock(store.INBOXES() + '.lock'):      # 從管理頁指定 session 時，常駐程式也會改這個檔
+        return change_inbox(args)
+
+
+def change_inbox(args):
     reg = store.registry()
     if args[:1] == ['add'] and len(args) >= 2:
         name, rest = args[1], args[2:]
@@ -281,18 +316,34 @@ def save_slack(cfg):
 
 def cmd_slack(args):
     if not args:
-        return fail('用法：claude-hub slack login|logout|channel|on|off|mute|unmute|threshold|cloud …')
-    cmd, rest = args[0], args[1:]
+        return fail('用法：claude-hub slack login|logout|bot|channel|on|off|mute|unmute|threshold|cloud …')
+    if args[0] == 'login':          # 要等人貼 token，不能佔著設定檔的鎖
+        return slack_login()
+    if args == ['bot', 'add']:
+        return bot_add()
+    if args[:2] == ['cloud', 'join']:      # 要等人在管理頁按允許
+        return cloud_join(args[2:])
+    with relay.config_lock():
+        return change_slack(args[0], args[1:])
+
+
+def change_slack(cmd, rest):
     cfg = relay.load_config()
     chans = cfg['channels'] = dict(cfg.get('channels') or {})
-    if cmd == 'login':
-        return slack_login()
+    target = rest[1] if cmd == 'channel' and len(rest) > 1 else rest[0] if cmd in ('mute', 'unmute') and rest else None
+    if (chans.get(target) or {}).get('cloud') and cfg.get('cloud_url') and rest[:1] != ['remove']:
+        return fail('#%s 由雲端管理頁設定，請到那裡改；在這裡改，下一則訊息進來就會被蓋掉' % chans[target].get('name'))
     if cmd == 'logout':
-        gone = [a for a in ('app-token', 'bot-token', 'cloud-key') if osdep.delete_token(a)]
+        accounts = ['app-token', 'bot-token', 'cloud-key'] + [relay.bot_account(a) for a in cfg.get('bots') or {}]
+        gone = [a for a in accounts if osdep.delete_token(a)]
+        if cfg.pop('bots', None):
+            save_slack(cfg)
         say('已從認證管理員移除：%s' % ('、'.join(gone) or '（本來就沒有）'), '要讓已連上的常駐程式斷線，再跑 claude-hub stop。')
         return 0
     if cmd == 'cloud':
         return slack_cloud(cfg, rest)
+    if cmd == 'bot':
+        return slack_bot(cfg, rest)
     if cmd in ('on', 'off') and not rest:
         cfg['enabled'] = cmd == 'on'
         save_slack(cfg)
@@ -305,7 +356,7 @@ def cmd_slack(args):
             return fail('要給數字')
         cfg['usage'] = dict(cfg['usage'], threshold=pct)
         save_slack(cfg)
-        say('週用量到 %g%% 時先擋 Slack' % pct)
+        say('週用量到 %g%% 時先擋 Slack%s' % (pct, '；雲端管理頁有設上限時，以那邊為準' if cfg.get('cloud_url') else ''))
         return 0
     if cmd in ('mute', 'unmute') and len(rest) == 2 and rest[0] in chans:
         muted = [u for u in chans[rest[0]].get('muted') or [] if u != rest[1]] + ([rest[1]] if cmd == 'mute' else [])
@@ -319,7 +370,7 @@ def cmd_slack(args):
         users = [u for u in (allow or '').replace(' ', '').split(',') if u]
         if opts or not (name and box and users):
             return fail('用法：claude-hub slack channel add <頻道ID> --name <頻道名> --inbox <收件匣> --allow U…,U…')
-        if not cid[:1] in 'CG' or not all(u[:1] in 'UW' for u in users):
+        if not cid.rpartition(':')[2][:1] in 'CG' or not all(u[:1] in 'UW' for u in users):
             return fail('頻道 ID 是 C 開頭、使用者 ID 是 U 開頭（不是名字）')
         store.inbox(box)   # 沒有這個收件匣就停
         chans[cid] = dict(chans.get(cid) or {}, name=name.lstrip('#'), inbox=box, enabled=True, allow_from=users)
@@ -342,8 +393,49 @@ def cmd_slack(args):
     return fail('看不懂這個指令或頻道沒登記（看 claude-hub help）')
 
 
+def key_owner(cfg):
+    """現在這把金鑰是給哪個雲端的；1.2 以前沒有記，就是正在連的那個。
+    🔒 一把金鑰只給一個雲端：換雲端就換新的，免得別的雲端拿到還有效的那把。"""
+    return cfg.get('cloud_key_for') or cfg.get('cloud_url')
+
+
+def cloud_join(args):
+    import platform
+    import webbrowser
+
+    try:
+        router = cloud_link.router_url(args[0] if len(args) in (1, 2) else '')
+    except ValueError as e:
+        return fail(str(e))
+    with relay.config_lock():
+        cfg = relay.load_config()
+        if cfg.get('cloud_url') not in (None, router):
+            return fail('這台已經接在另一個雲端：%s\n真的要換，先執行 claude-hub slack cloud off' % cfg['cloud_url'])
+        key = osdep.get_token('cloud-key') if key_owner(cfg) == router else None
+        if not key:
+            key, _ = cloud_link.new_key()
+            osdep.set_token('cloud-key', key)
+        cfg['cloud_key_for'] = router
+        save_slack(cfg)
+    if not cloud_link.join(args[0], router, key, 'windows', platform.node(), args[1] if len(args) == 2 else '', say, webbrowser.open):
+        return 1
+    with relay.config_lock():
+        cfg = relay.load_config()
+        if not cfg.get('cloud_url') and osdep.get_token('app-token'):
+            # ⚠️ 這台正直接連 Slack：Slack App 那邊沒一起改就切過去，會兩邊都收不到
+            say('這台目前直接連 Slack，收信方式沒有改。要改由雲端收信，先照 slack-router/README.md 切換 Slack App，再執行：',
+                'claude-hub slack cloud on ' + router)
+            return 0
+        cfg['cloud_url'] = router
+        save_slack(cfg)
+    if not osdep.get_token('bot-token'):
+        say('還差機器人的 token：claude-hub slack login（問 xapp- 時按 Enter 跳過），再 claude-hub stop、claude-hub start')
+        return 0
+    # 一律重開：常駐程式可能還拿著舊金鑰、連著舊網址，或早就停了。這幾秒的訊息在雲端排隊
+    return cmd_stop() or cmd_start()
+
+
 def slack_cloud(cfg, args):
-    from . import cloud_link
     if args == ['key'] or args == ['key', '--new']:
         # 🔒 金鑰只存在這台的認證管理員，畫面上只印 SHA-256；雲端拿到它也無法反推金鑰
         key = None if '--new' in args else osdep.get_token('cloud-key')
@@ -354,13 +446,19 @@ def slack_cloud(cfg, args):
         return 0
     if args[:1] == ['on'] and len(args) == 2:
         try:
-            cfg['cloud_url'] = cloud_link.check_url(args[1])
+            url = cloud_link.check_url(args[1])
         except ValueError as e:
             return fail(str(e))
+        if key_owner(cfg) not in (None, url):
+            key, digest = cloud_link.new_key()
+            osdep.set_token('cloud-key', key)
+            say('換了雲端，金鑰也換新的。要讓新的雲端認得這台，用管理頁的「接上電腦」，或登記這串識別碼：', digest)
+        cfg['cloud_url'] = cfg['cloud_key_for'] = url
     elif args == ['off']:
+        cfg['cloud_key_for'] = key_owner(cfg)
         cfg.pop('cloud_url', None)
     else:
-        return fail('用法：claude-hub slack cloud key｜on <wss://…/connect>｜off')
+        return fail('用法：claude-hub slack cloud join <管理頁網址> <邀請碼>｜key｜on <wss://…/connect>｜off')
     save_slack(cfg)
     say('收信方式：%s' % ('雲端分流' if cfg.get('cloud_url') else '直接連 Slack'), '重開才會生效：claude-hub stop，再 claude-hub start')
     return 0
@@ -379,9 +477,81 @@ def slack_login():
             continue
         if not value.startswith(prefix):
             return fail('開頭應該是 %s，沒有存' % prefix)
+        if account == 'bot-token' and not same_main(value):
+            return fail('沒有存', 1)
         osdep.set_token(account, value)
         say('  已存進認證管理員')
     say('完成。常駐程式一分鐘內會自己連上；看 claude-hub status。')
+    return 0
+
+
+def same_main(token):
+    """🔒 換成另一個 Slack App 的 token，原本的頻道名單會整份變成新機器人的，要本人確認過才換。"""
+    from slack_sdk.web import WebClient
+
+    old = relay.load_config().get('main_app')
+    if not old:
+        return True
+    try:
+        app, me = cloud_link.identify(WebClient(token=token))
+    except Exception as e:   # noqa: BLE001 —— 只印錯誤碼，不印請求內容
+        say('Slack 不接受：%s' % cloud_link.slack_error(e))
+        return False
+    if app == old:
+        return True
+    say('這是另一個機器人 %s（%s），原本的是 %s。' % (me.get('user'), app, old),
+        '換過去的話，這台登記過的頻道與名單都會變成新機器人的。只是要多加一個，請改用 claude-hub slack bot add。')
+    if input('要換過去請輸入 yes：').strip().lower() != 'yes':
+        return False
+    relay.remember_main(app, me.get('user_id'))
+    return True
+
+
+def slack_bot(cfg, args):
+    bots = cfg['bots'] = dict(cfg.get('bots') or {})
+    if not args:
+        say('主要機器人：%s' % ('token 已存' if osdep.get_token('bot-token') else '還沒設定（claude-hub slack login）'),
+            *['%s（%s）：%s' % (b.get('name') or app, app, 'token 已存' if osdep.get_token(relay.bot_account(app)) else '缺 token')
+              for app, b in bots.items()])
+        return 0
+    if args[0] != 'remove' or len(args) != 2 or args[1] not in bots:
+        return fail('用法：claude-hub slack bot [add | remove <App ID>]')
+    osdep.delete_token(relay.bot_account(args[1]))
+    gone = bots.pop(args[1])
+    save_slack(cfg)
+    # 🎯 頻道設定留著：重新加回來就能用；這段時間的訊息在雲端排隊
+    say('已移除機器人 %s。重開才會生效：claude-hub stop，再 claude-hub start' % (gone.get('name') or args[1]))
+    return 0
+
+
+def bot_add():
+    """🔒 跟 login 一樣，token 只在不顯示的輸入框貼。是哪個 App 由 Slack 回答，不用使用者自己填，免得配錯。"""
+    import getpass
+    from slack_sdk.web import WebClient
+
+    if not sys.stdin or not sys.stdin.isatty():
+        return fail('這個指令要自己在終端機視窗裡跑（貼上時畫面不會顯示）')
+    if not relay.load_config().get('cloud_url'):
+        return fail('多個機器人要用雲端分流：先在管理頁按「接上電腦」。直接連 Slack 時只能用一個')
+    main = osdep.get_token('bot-token')
+    if not main:
+        return fail('先設定主要機器人：claude-hub slack login')
+    token = getpass.getpass('貼上另一個機器人的 Bot User OAuth Token（xoxb- 開頭），按 Enter：').strip()
+    if not token.startswith('xoxb-'):
+        return fail('開頭應該是 xoxb-，沒有存')
+    try:
+        app, me = cloud_link.identify(WebClient(token=token))
+        first = cloud_link.identify(WebClient(token=main))[0]
+    except Exception as e:   # noqa: BLE001 —— 只印錯誤碼，不印請求內容
+        return fail('Slack 不接受：%s' % cloud_link.slack_error(e), 1)
+    if app == first:
+        return fail('這是主要機器人的 token；要換它的 token 請用 claude-hub slack login')
+    osdep.set_token(relay.bot_account(app), token)
+    with relay.config_lock():
+        cfg = relay.load_config()
+        cfg['bots'] = dict(cfg.get('bots') or {}, **{app: {'name': me.get('user')}})
+        save_slack(cfg)
+    say('已加上機器人 %s（%s）。重開才會生效：claude-hub stop，再 claude-hub start' % (me.get('user'), app))
     return 0
 
 
@@ -420,10 +590,23 @@ def gate(cfg):
 
 
 def here(args):
-    name = args[0] if args else store.inbox_for_cwd(os.getcwd())
+    name = args[0] if args else store.inbox_here(os.getcwd(), session_env()['sessionId'])
     if not name:
-        raise SystemExit('目前資料夾不屬於任何收件匣，請指定名稱（看 claude-hub status）')
+        raise SystemExit('看不出是哪個收件匣，請指定名稱（看 claude-hub status）')
     return name
+
+
+def cmd_board(args):
+    if args[:1] in (['help'], ['--help'], ['-h']):
+        say(cloud_link.BOARD_HELP)
+        return 0
+    url, key = relay.load_config().get('cloud_url'), osdep.get_token('cloud-key')
+    if not url or not key:
+        return fail('這台還沒接上雲端（claude-hub slack cloud join …）')
+    try:
+        return cloud_link.board(args, url, key, say, os.environ.get('CLAUDE_CODE_SESSION_ID'))
+    except ValueError as e:
+        return fail(e)
 
 
 def cmd_handover(args):
@@ -533,6 +716,21 @@ def cmd_usage_write(args):
     return 0
 
 
+def cmd_wake_claim():
+    """叫醒 mod 呼叫：領一筆要叫醒的 session。沒有就什麼都不印。"""
+    job = inbox.waker().claim(inbox.sleeping())
+    if job:
+        say(json.dumps(job, ensure_ascii=False))
+    return 0
+
+
+def cmd_wake_done(args):
+    if len(args) != 2:
+        return fail('用法：claude-hub wake-done <編號> ok|failed')
+    inbox.waker().done(args[0], args[1] == 'ok')
+    return 0
+
+
 def cmd_logs(args):
     n = int(args[0]) if args and args[0].isdigit() else 30
     try:
@@ -578,8 +776,8 @@ def cmd_doctor(args):
         entry = registry_entry(env['sessionId'])
         if check(entry is not None, '找得到 session 登記卡', '應該在 %s' % os.path.join(osdep.claude_dir(), 'sessions')):
             check(entry.get('messagingSocketPath') == env['socket'], '登記卡上的收訊口與 session 一致')
-    name = store.inbox_for_cwd(os.getcwd())
-    check(bool(name), '這個資料夾屬於收件匣：%s' % name if name else '這個資料夾屬於某個收件匣',
+    name = store.inbox_here(os.getcwd(), env['sessionId'])
+    check(bool(name), '這個 session 的收件匣：%s' % name if name else '這個資料夾屬於某個收件匣',
           'claude-hub inbox add <名稱> --folder "%s"' % os.getcwd())
     if up and name:
         s = control.call({'cmd': 'status', 'inbox': name})
@@ -601,7 +799,8 @@ def main(argv=None):
         'inbox': lambda: cmd_inbox(args), 'slack': lambda: cmd_slack(args), 'handover': lambda: cmd_handover(args),
         'reply': lambda: cmd_reply(args), 'threads': lambda: cmd_threads(args), 'mark': lambda: cmd_mark(args),
         'send': lambda: cmd_send(args), 'doctor': lambda: cmd_doctor(args), 'logs': lambda: cmd_logs(args),
-        'usage-write': lambda: cmd_usage_write(args),
+        'usage-write': lambda: cmd_usage_write(args), 'board': lambda: cmd_board(args),
+        'wake-claim': cmd_wake_claim, 'wake-done': lambda: cmd_wake_done(args),
     }
     if cmd == 'usage':
         say(json.dumps({'cache': store.load_json(store.USAGE(), None), 'gate': gate(relay.load_config())}, ensure_ascii=False))

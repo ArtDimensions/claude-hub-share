@@ -22,7 +22,7 @@ for k in ('CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_
     os.environ.pop(k, None)
 
 from claude_hub import cli, control, hooks, osdep, relay as R, store  # noqa: E402
-from claude_hub.inbox import Hub  # noqa: E402
+from claude_hub.inbox import Hub, Inbox  # noqa: E402
 
 PROJ = os.path.join(TMP, '專案 甲')
 os.makedirs(os.path.join(PROJ, 'sub'))
@@ -32,9 +32,14 @@ RESET = 1796796000   # 2026-12-09T06:00:00Z ＝ 台北 12/9（三）14:00
 IS_WIN = sys.platform == 'win32'
 
 
-def run_cli(*args, stdin=''):
+class Terminal(io.StringIO):
+    def isatty(self):
+        return True
+
+
+def run_cli(*args, stdin='', tty=False):
     out, err = io.StringIO(), io.StringIO()
-    with mock.patch('sys.stdin', io.StringIO(stdin)), mock.patch('sys.stdout', out), mock.patch('sys.stderr', err):
+    with mock.patch('sys.stdin', (Terminal if tty else io.StringIO)(stdin)), mock.patch('sys.stdout', out), mock.patch('sys.stderr', err):
         try:
             code = cli.main(list(args))
         except SystemExit as e:
@@ -272,7 +277,7 @@ class Slack(Base):
         self.assertEqual(run_cli('hook-stop', stdin=json.dumps(dict(hook, session_id='other')))[1], '')
         # 回覆
         t = 'C_REG:1796637873.8246'
-        with mock.patch.object(R, 'web_client', lambda: self.web):
+        with mock.patch.object(R, 'web_client', lambda app='': self.web):
             self.assertEqual(run_cli('reply', t, '內容')[0], 2)                      # 沒帶 --done／--open
             self.assertEqual(run_cli('reply', t, '--done', '--open', 'x', '內容')[0], 2)
             self.assertEqual(run_cli('reply', 'C_X:1', '--done', '內容')[0], 2)      # 沒登記的頻道
@@ -492,6 +497,119 @@ class Hardening(Slack):
         self.assertTrue(self.process(ev(ts='7.7', text='設定壞掉時來的')))    # 常駐程式沿用上一份
         self.assertIn('設定壞掉時來的', self.posts[-1][2])
 
+    def hook(self, cmd, cwd, sid='sid-a', token='T', **more):
+        env = {'CLAUDE_CODE_SESSION_ID': sid, 'CLAUDE_CODE_MESSAGING_TOKEN': token, 'CLAUDE_CODE_MESSAGING_SOCKET': self.a.addr}
+        with mock.patch.dict(os.environ, env):
+            code, out, _ = run_cli(cmd, stdin=json.dumps(dict(more, cwd=cwd, session_id=sid)))
+        self.assertEqual(code, 0)
+        return out
+
+    def test_receiver_outside_folder_registers_after_restart(self):
+        """收件的 session 開在別的資料夾，重開後要自己重新登記；沒在收件的照舊不登記。"""
+        self.hub.handle(dict(self.a.reg('舊'), cmd='handover', cwd=TMP))
+        self.a.up(self.a.addr + '-new')                                       # 重開：收訊口與通行碼都換了
+        self.hook('hook-register', TMP, sid='別人')
+        self.hub.tick()
+        self.assertFalse(self.hub.send('box', 'slack', '重開後來的')['delivered'])
+        self.hook('hook-register', TMP, token='新')
+        self.hub.tick()
+        self.assertEqual(self.posts[-1][:2], (self.a.addr, '新'))
+        self.assertIn('重開後來的', self.posts[-1][2])
+        self.assertEqual(sorted(self.hub.boxes['box'].tokens), ['sid-a'])
+        self.assertEqual(self.hub.boxes['box'].current, 'sid-a')
+
+    def test_receiver_in_another_inbox_folder_registers_both(self):
+        """人在乙的資料夾、收的是甲的信：兩個都要登記，不能只顧資料夾那個。"""
+        run_cli('inbox', 'add', 'yi', '--folder', PROJ + '2')
+        self.hub.handle(dict(self.a.reg('舊'), cmd='handover', cwd=PROJ + '2'))
+        self.hook('hook-register', PROJ + '2', token='新')
+        self.hub.tick()
+        for name in ('box', 'yi'):
+            self.assertEqual(self.hub.box(name).tokens['sid-a']['token'], '新')
+
+    def test_failed_register_is_kept_and_retried(self):
+        """常駐程式有回應但登記沒成功（檔案被防毒鎖住）：要留一份再補，不能無聲消失。"""
+        with mock.patch.object(control, 'call', lambda req, timeout: self.hub.handle(req)), \
+                mock.patch.object(Inbox, 'register', side_effect=PermissionError('被防毒鎖住')):
+            self.hook('hook-register', PROJ)
+        self.assertIsNone(self.hub.box('box').current)
+        self.hub.tick()
+        self.assertEqual(self.hub.box('box').current, 'sid-a')
+
+    def test_late_registers_oldest_first_and_bad_file_skipped(self):
+        """同一個 session 留了兩份：較新的通行碼要贏，不看檔名順序。內容壞掉的跳過並刪掉，不能卡住送信。"""
+        self.hub.handle(self.a.reg('最舊'))
+        now = time.time()
+        for new, old in (('a', 'b'), ('b', 'a')):
+            for name, age, req in ((new, 10, self.a.reg('新')), (old, 20, self.a.reg('舊')),
+                                   ('c', 30, dict(self.a.reg(), also=5)), ('d', 40, ['壞掉'])):
+                p = store.path('register', name + '.json')
+                store.save_json(p, req)
+                os.utime(p, (now - age, now - age))
+            self.hub.tick()
+            self.assertEqual(self.hub.box('box').tokens['sid-a']['token'], '新')
+            self.assertEqual(os.listdir(store.path('register')), [])
+
+    def test_register_online_in_one_call(self):
+        """常駐程式開著時，收幾個收件匣都只送一次；沒在收的不會因此接手。"""
+        run_cli('inbox', 'add', 'yi', '--folder', PROJ + '2')
+        run_cli('inbox', 'add', 'bing', '--folder', PROJ + '2')
+        for name in ('box', 'yi'):
+            self.hub.handle(dict(self.a.reg('舊'), cmd='handover', inbox=name, cwd=TMP))
+        asked = []
+        with mock.patch.object(control, 'call', lambda req, timeout: asked.append(req) or self.hub.handle(req)):
+            self.hook('hook-register', TMP, token='新')
+        self.assertEqual(len(asked), 1)
+        self.assertEqual([self.hub.box(n).tokens['sid-a']['token'] for n in ('box', 'yi')], ['新', '新'])
+        self.hub.handle(dict(asked[0], also=['box', 'bing', '沒有這個']))
+        self.assertEqual((self.hub.box('bing').current, self.hub.box('bing').tokens), (None, {}))
+
+    def test_one_bad_inbox_does_not_stop_others(self):
+        run_cli('inbox', 'add', 'aa', '--folder', PROJ + '2')                 # 排在前面、壞掉的
+        run_cli('inbox', 'add', 'zz', '--folder', PROJ + '2')
+        self.hub.handle(self.a.reg())
+        self.assertTrue(self.process(ev()))
+        self.hub.handle(dict(self.a.reg(), cmd='handover', inbox='zz'))
+        store.save_json(store.path('data', 'aa', 'current.json'), ['壞掉'])
+        real = store.load_threads
+
+        def locked(box):
+            if box['name'] == 'zz':
+                raise PermissionError('被防毒鎖住')
+            return real(box)
+        with mock.patch.object(store, 'load_threads', locked):
+            self.assertEqual(json.loads(self.hook('hook-stop', PROJ))['decision'], 'block')
+        self.hook('hook-register', PROJ, token='新')
+        self.hub.tick()
+        self.assertEqual([self.hub.box(n).tokens['sid-a']['token'] for n in ('box', 'zz')], ['新', '新'])
+
+    def test_unreadable_files_do_not_slow_every_session(self):
+        for i in range(6):
+            run_cli('inbox', 'add', 'b%d' % i, '--folder', PROJ + '2')
+
+        def locked(fn, seconds=2.0):
+            time.sleep(seconds)
+            raise PermissionError
+        reg = store.registry()
+        with mock.patch.object(osdep, 'retry_permission', locked):
+            t = time.time()
+            self.assertEqual(store.inboxes_of_session('sid-a', reg), [])
+        self.assertLess(time.time() - t, 1)
+
+    def test_receiver_outside_folder_is_reminded(self):
+        """結案提醒跟著收件的 session 走，提醒裡的指令在哪個資料夾都能跑。"""
+        self.hub.handle(dict(self.a.reg(), cmd='handover', cwd=TMP))
+        self.assertTrue(self.process(ev()))
+        out = json.loads(self.hook('hook-stop', TMP))
+        self.assertEqual(out['decision'], 'block')
+        self.assertIn('claude-hub mark box <頻道>:<串>', out['reason'])
+        self.assertEqual(self.hook('hook-stop', TMP, sid='別人'), '')
+        self.assertIn('1 串未結案', self.hook('hook-register', TMP))
+        with mock.patch.dict(os.environ, {'CLAUDE_CODE_SESSION_ID': 'sid-a'}), mock.patch.object(os, 'getcwd', lambda: TMP):
+            self.assertIn('box：1 串未結案', run_cli('threads')[1])
+        with mock.patch.object(os, 'getcwd', lambda: TMP):
+            self.assertIn('請指定名稱', str(run_cli('threads')[0]))
+
     def test_transient_file_error_retried_once_only(self):
         self.hub.handle(self.a.reg())
         real, n = store.append_jsonl, []
@@ -510,7 +628,7 @@ class Hardening(Slack):
         with mock.patch.object(store, 'note_incoming', side_effect=PermissionError()):
             self.assertTrue(self.process(ev()))
         self.assertEqual(len(self.posts), 1)
-        with mock.patch.object(R, 'web_client', lambda: self.web), \
+        with mock.patch.object(R, 'web_client', lambda app='': self.web), \
                 mock.patch.object(store, 'note_reply', side_effect=PermissionError()):
             code, out, err = run_cli('reply', 'C_REG:1', '--done', 'ok')
         self.assertEqual(code, 0)
@@ -582,7 +700,7 @@ class Cloud(Slack):
     """雲端分流的接點；雲端本身的測試在 slack-router。"""
     test_blocked = test_full_round = test_mark = test_usage_gate = test_loop_guard_and_muted_context = None
 
-    def start(self, tokens=('cloud-key', 'bot-token')):
+    def start(self, tokens=('cloud-key', 'bot-token'), webs=None):
         from claude_hub import cloud_link
         made = []
 
@@ -596,8 +714,12 @@ class Cloud(Slack):
 
             def stop(self):
                 self.on.append('stop')
-        self.web.auth_test = lambda: {'user_id': 'U_BOT', 'team': 'T'}
-        slack_sdk = mock.Mock(WebClient=lambda token: self.web)
+
+            def nudge(self):
+                self.on.append('nudge')
+        self.web.auth_test = lambda: {'user_id': 'U_BOT', 'bot_id': 'B_BOT', 'user': 'bot', 'team': 'T'}
+        self.web.bots_info = lambda bot: {'bot': {'app_id': 'A0MAIN01'}}
+        slack_sdk = mock.Mock(WebClient=lambda token: (webs or {}).get(token, self.web))
         with mock.patch.object(cloud_link, 'CloudLink', Link), mock.patch.dict(sys.modules, {'slack_sdk.web': slack_sdk}), \
                 mock.patch.object(osdep, 'get_token', lambda a: a if a in tokens else None):
             self.relay.start()
@@ -610,9 +732,10 @@ class Cloud(Slack):
 
     def test_receive_and_ack(self):
         link = self.start()
-        url, key, channels, handle, _, on_status = link.a
+        url, key, channels, handle, _, on_status, _, apps, _ = link.a
         self.assertEqual((url, key, link.on), ('wss://x.example/connect', 'cloud-key', ['start']))
-        self.assertIn('C_REG', channels())
+        self.assertIn('C_REG', channels())                 # 主要機器人不帶前綴，舊雲端才看得懂
+        self.assertEqual(apps, ['A0MAIN01'])
         self.assertIs(handle(ev()), True)
         self.assertEqual(len(self.posts), 1)
         self.assertIs(handle(ev()), True)                  # 雲端重送同一則：確認收下，但不再轉
@@ -625,6 +748,198 @@ class Cloud(Slack):
         self.assertEqual(store.load_json(R.STATE())['status'], 'connected')
         self.relay.close()
         self.assertEqual(link.on, ['start', 'stop'])
+
+    MANAGED = {'channel': 'C_NEW', 'name': '新頻道', 'machine': 'pc', 'inbox': 'box', 'enabled': True, 'version': 1,
+               'people': {'U_OK': {'name': '甲', 'state': 'on'}, 'U_M': {'name': '乙', 'state': 'mute'}}}
+
+    def test_managed_channel(self):
+        """管理頁設定的頻道：本機沒登記也能收，回覆認得，設定以每則訊息帶來的為準。"""
+        link = self.start()
+        handle, channels = link.a[3], link.a[2]
+        self.assertIs(handle(ev(channel='C_NEW'), self.MANAGED, 80), True)
+        self.assertEqual(len(self.posts), 1)
+        cfg = store.load_json(store.SLACK())
+        self.assertEqual((cfg['channels']['C_NEW']['allow_from'], cfg['channels']['C_NEW']['muted'], cfg['usage']['threshold']),
+                         (['U_OK'], ['U_M'], 80))
+        self.assertNotIn('C_NEW', channels())              # 分給誰由管理頁決定，本機不搶
+        self.assertEqual(R.resolve_post_target(cfg, 'C_NEW', 'sid-a')['inbox'], 'box')
+        self.assertIs(handle(ev(channel='C_NEW', user='U_M', ts='2.1'), self.MANAGED), True)
+        moved = dict(self.MANAGED, people={'U_M': {'name': '乙', 'state': 'on'}})
+        self.assertIs(handle(ev(channel='C_NEW', ts='2.2'), moved), True)
+        self.assertEqual(len(self.posts), 1)               # 被暫停的、被移出名單的都沒有轉
+        self.assertIs(handle(ev(channel='C_NEW', user='U_M', ts='2.3'), moved), True)
+        self.assertEqual(len(self.posts), 2)
+        for args in (('mute', 'C_NEW', 'U_M'), ('channel', 'off', 'C_NEW')):
+            self.assertEqual(run_cli('slack', *args)[0], 2)
+        self.assertEqual(run_cli('slack', 'channel', 'remove', 'C_NEW')[0], 0)
+
+    def two_bots(self, **over):
+        """主要機器人之外再加一個 A0TWO002。回傳（link, 第二個機器人的 Slack client）。"""
+        cfg = store.load_json(store.SLACK())
+        store.save_json(store.SLACK(), dict(cfg, bots={'A0TWO002': {'name': 'two'}}))
+        two = mock.Mock()
+        two.auth_test.return_value = {'user_id': 'U_TWO', 'bot_id': 'B_TWO', 'user': 'two'}
+        two.bots_info.return_value = {'bot': {'app_id': 'A0TWO002'}}
+        two.conversations_history.return_value = {'messages': []}
+        two.configure_mock(**over)
+        return self.start(('cloud-key', 'bot-token', 'bot-token:A0TWO002'), {'bot-token:A0TWO002': two}), two
+
+    def test_second_bot(self):
+        """同一則訊息 @ 兩個機器人：各收一次、各用自己的機器人按 👀 與回覆。"""
+        link, two = self.two_bots()
+        handle = link.a[3]
+        self.assertEqual(link.a[7], ['A0MAIN01', 'A0TWO002'])
+        first, second = dict(ev(channel='C_NEW'), api_app_id='A0MAIN01'), dict(ev(channel='C_NEW'), api_app_id='A0TWO002')
+        self.assertIs(handle(first, self.MANAGED), True)
+        self.assertIs(handle(second, dict(self.MANAGED, name='第二個', people={'U_M': {'name': '乙', 'state': 'on'}})), True)
+        self.assertEqual(len(self.posts), 1)                            # 名單各自算：U_OK 不在第二個的名單
+        self.assertEqual(two.chat_postEphemeral.call_args[1]['channel'], 'C_NEW')
+        self.assertIs(handle(dict(second, event=dict(second['event'], user='U_M', ts='7.7')),
+                             dict(self.MANAGED, people={'U_M': {'name': '乙', 'state': 'on'}})), True)
+        self.assertEqual(len(self.posts), 2)
+        self.assertIn('reply A0TWO002:C_NEW:7.7', self.posts[1][2])
+        self.assertEqual(two.reactions_add.call_args[1], {'channel': 'C_NEW', 'timestamp': '7.7', 'name': 'eyes'})
+        cfg = store.load_json(store.SLACK())
+        self.assertEqual((cfg['channels']['C_NEW']['allow_from'], cfg['channels']['A0TWO002:C_NEW']['allow_from']), (['U_OK'], ['U_M']))
+        info = link.a[6]()
+        self.assertEqual([a['id'] for a in info['apps']], ['A0MAIN01', 'A0TWO002'])
+        self.assertEqual(info['inboxes'][0]['open'], {'C_NEW': 1, 'A0TWO002:C_NEW': 1})
+        with mock.patch.object(R, 'web_client', lambda app='': two if app == 'A0TWO002' else None):
+            two.chat_postMessage.return_value = {'ts': '8.8'}
+            R.post_reply(cfg, 'A0TWO002:C_NEW', '7.7', '好', 'sid-a')
+            self.assertEqual(two.chat_postMessage.call_args[1]['channel'], 'C_NEW')
+            with self.assertRaises(ValueError):                         # 缺主要機器人的 token：不能改用第二個回
+                R.post_reply(cfg, 'C_NEW', '1.1', '好', 'sid-a')
+
+    def test_message_for_a_bot_without_token(self):
+        handle = self.start().a[3]
+        self.assertIs(handle(dict(ev(channel='C_NEW'), api_app_id='A0OTHER9'), self.MANAGED), False)
+        self.assertNotIn('C_NEW', store.load_json(store.SLACK()).get('channels') or {})
+        self.assertEqual(self.posts, [])
+
+    @staticmethod
+    def refusal(code):
+        return type('Refused', (Exception,), {'response': {'error': code}})
+
+    def test_bad_second_token(self):
+        for code in ('token_revoked', 'missing_scope'):                 # 不能用：其他機器人照常
+            link, _ = self.two_bots(**{'bots_info.side_effect': self.refusal(code)})
+            self.assertEqual(link.a[7], ['A0MAIN01'])
+            link.a[5]('connected', '')
+            self.assertIn(code, store.load_json(R.STATE())['problems'][0])
+        for error in (ConnectionError, self.refusal('ratelimited')):    # 等一下就會好：整份重試，不能當成沒有這個機器人
+            with self.assertRaises(error):
+                self.two_bots(**{'auth_test.side_effect': error})
+        link, _ = self.two_bots(**{'bots_info.return_value': {'bot': {'app_id': 'A0ELSE77'}}})
+        self.assertEqual(link.a[7], ['A0MAIN01'])                       # token 換成別的 App 的
+
+    def test_main_bot_without_users_read(self):
+        """以前不需要 users:read 也收得到信，更新後要照收，只是不回報有哪些機器人。"""
+        web = mock.Mock()
+        web.auth_test.return_value = {'user_id': 'U_BOT', 'bot_id': 'B_BOT', 'user': 'bot'}
+        web.bots_info.side_effect = self.refusal('missing_scope')
+        web.conversations_history.return_value = {'messages': []}
+        link = self.start(webs={'bot-token': web})
+        self.assertEqual((link.a[7], 'apps' in link.a[6]()), ([], False))
+        self.assertIs(link.a[3](dict(ev(channel='C_NEW'), api_app_id='A0MAIN01'), self.MANAGED), True)
+        self.assertEqual(len(self.posts), 1)
+        link.a[5]('connected', '')
+        self.assertIn('users:read', store.load_json(R.STATE())['problems'][0])
+
+    def test_main_token_of_another_app(self):
+        """🔒 主要 token 換成別的 App：停下來，不能拿原本的名單去收新機器人的信。"""
+        import getpass
+        from claude_hub import cloud_link
+        self.start()
+        self.assertEqual(store.load_json(store.SLACK())['main_app'], 'A0MAIN01')
+        other = mock.Mock()
+        other.auth_test.return_value = {'user_id': 'U_X', 'bot_id': 'B_X', 'user': 'x'}
+        other.bots_info.return_value = {'bot': {'app_id': 'A0ELSE77'}}
+        with self.assertRaises(cloud_link.SwitchedApp) as cm:
+            self.start(webs={'bot-token': other})
+        self.assertIn('slack login', cloud_link.slack_error(cm.exception))
+        with mock.patch.object(other, 'bots_info', side_effect=self.refusal('missing_scope')), self.assertRaises(cloud_link.SwitchedApp):
+            self.start(webs={'bot-token': other})          # 看不出是哪個 App 時，改看是不是同一個機器人
+        kept = {}
+        for answer, code, app in (('n', 1, 'A0MAIN01'), ('yes', 0, 'A0ELSE77')):
+            typed = ['', 'xoxb-other']
+            with mock.patch.object(osdep, 'set_token', kept.__setitem__), \
+                    mock.patch.dict(sys.modules, {'slack_sdk.web': mock.Mock(WebClient=lambda token: other)}), \
+                    mock.patch.object(getpass, 'getpass', lambda p: typed.pop(0)), mock.patch('builtins.input', lambda p: answer):
+                self.assertEqual(run_cli('slack', 'login', tty=True)[0], code)
+            self.assertEqual((store.load_json(store.SLACK())['main_app'], 'bot-token' in kept), (app, code == 0))
+        self.start(webs={'bot-token': other})
+
+    def test_odd_channel_names(self):
+        """🔒 訊息裡的頻道夾帶別的 App：不收。雲端退回舊版時設定帶著前綴：不能重複加。"""
+        link, _ = self.two_bots()
+        self.assertIs(link.a[3](dict(ev(channel='A0TWO002:C_NEW'), api_app_id='A0MAIN01'), self.MANAGED), False)
+        self.assertEqual(self.posts, [])
+        two = dict(ev(channel='C_NEW'), api_app_id='A0TWO002')
+        self.assertIs(link.a[3](two, dict(self.MANAGED, channel='A0TWO002:C_NEW')), True)
+        self.assertEqual(len(self.posts), 1)
+        self.assertIn('A0TWO002:C_NEW', store.load_json(store.SLACK())['channels'])
+
+    def test_bot_commands(self):
+        import getpass
+        from claude_hub import cloud_link
+        kept = {'bot-token': 'xoxb-main', 'cloud-key': 'k'}
+        ids = {'xoxb-main': 'A0MAIN01', 'xoxb-two': 'A0TWO002'}
+        typed = ['xoxb-main', 'nope', 'xoxb-two']
+        with mock.patch.multiple(osdep, get_token=kept.get, set_token=kept.__setitem__, delete_token=lambda a: kept.pop(a, None)), \
+                mock.patch.dict(sys.modules, {'slack_sdk.web': mock.Mock(WebClient=lambda token: token)}), \
+                mock.patch.object(cloud_link, 'identify', lambda t: (ids[t], {'user': 'two'})), \
+                mock.patch.object(getpass, 'getpass', lambda p: typed.pop(0)):
+            self.assertEqual(run_cli('slack', 'bot', 'add')[0], 2)      # 🔒 Claude 代跑（不是終端機）：不收 token
+            self.assertEqual([run_cli('slack', 'bot', 'add', tty=True)[0] for _ in range(2)], [2, 2])
+            code, out = run_cli('slack', 'bot', 'add', tty=True)[:2]
+            self.assertEqual((code, kept['bot-token:A0TWO002']), (0, 'xoxb-two'))
+            self.assertNotIn('xoxb', out)                               # 🔒 token 不出現在畫面上
+            self.assertIn('two（A0TWO002）：token 已存', run_cli('slack', 'bot')[1])
+            self.assertEqual(run_cli('slack', 'bot', 'remove', 'A0TWO002')[0], 0)
+            self.assertNotIn('bot-token:A0TWO002', kept)
+            self.assertEqual(store.load_json(store.SLACK())['bots'], {})
+
+    def test_missing_inbox_stays_in_cloud(self):
+        handle = self.start().a[3]
+        self.assertIs(handle(ev(channel='C_NEW'), dict(self.MANAGED, inbox='nope')), False)
+        self.assertIs(handle(ev(channel='C_NEW'), self.MANAGED), True)
+        self.assertEqual(len(self.posts), 1)
+        with mock.patch.object(self.relay, 'deliver', lambda *a: (False, {})):
+            self.assertIs(handle(ev(ts='3.3')), False)     # 沒存進收件匣就不能確認收下
+        self.assertIs(handle(ev(ts='3.3')), True)
+        self.assertEqual(len(self.posts), 2)
+
+    def test_switch_off_keeps_in_cloud(self):
+        link = self.start()
+        run_cli('slack', 'off')
+        self.assertIs(link.a[3](ev(channel='C_NEW'), self.MANAGED), False)
+        self.assertIs(link.a[6]()['receiving'], False)
+        run_cli('slack', 'on')
+        self.assertIs(link.a[3](ev(channel='C_NEW'), self.MANAGED), True)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_retries_do_not_trip_loop_guard(self):
+        handle = self.start().a[3]
+        with mock.patch.object(self.relay, 'deliver', lambda *a: (False, {})):
+            for _ in range(25):
+                self.assertIs(handle(ev()), False)
+        self.assertIs(handle(ev()), True)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_report(self):
+        link = self.start()
+        self.web.users_list = lambda **kw: {'members': [
+            {'id': 'U_OK', 'profile': {'real_name': '甲'}}, {'id': 'U_GONE', 'deleted': True}, {'id': 'USLACKBOT'}, {'id': 'U_BOT'}]}
+        link.a[3](ev())
+        link.a[3](ev(channel='C_NEW', ts='4.4'), self.MANAGED)
+        info = link.a[6]()
+        self.assertEqual((info['people'], info['bot']), ([{'id': 'U_OK', 'name': '甲'}], 'bot'))
+        self.assertEqual([c['channel'] for c in info['channels']], ['C_REG'])    # 已交給管理頁的不再回報
+        self.assertEqual(info['inboxes'][0]['open'], {'C_REG': 1, 'C_NEW': 1})
+        self.assertTrue(info['inboxes'][0]['reachable'])
+        self.assertNotIn('進度', json.dumps(info, ensure_ascii=False))
+        self.assertNotIn(PROJ, json.dumps(info))
 
     def test_shutdown_in_the_middle(self):
         handle = self.start().a[3]
@@ -669,6 +984,66 @@ class Cloud(Slack):
         self.assertIn('[OK] Slack token 已存', out)
         self.assertNotIn('雲端分流金鑰', out)
 
+    def test_join(self):
+        """申請接上：等到允許才改收信方式；正直接連 Slack 的電腦只登記，不改。"""
+        from claude_hub import cloud_link
+        admin, router = 'https://claude-hub-admin.x.workers.dev', 'wss://slack-router.x.workers.dev/connect'
+        for bad in ('http://claude-hub-admin.x.workers.dev', 'https://evil.example', 'https://claude-hub-admin.x@evil.example', ''):
+            with self.assertRaises(ValueError):
+                cloud_link.router_url(bad)
+        for tokens, answers, code, url in (
+                ({'bot-token': 'b'}, ['pending', OSError(), 'ok'], 0, router),
+                ({'bot-token': 'b'}, ['pending', 'denied'], 1, None),
+                ({'bot-token': 'b', 'app-token': 'a'}, ['ok'], 0, None)):
+            run_cli('slack', 'cloud', 'off')
+            kept, left, opened, asked = dict(tokens), list(answers), [], []
+
+            def ask(url, key, *a):
+                asked.append((url, key))
+                x = left.pop(0)
+                if isinstance(x, Exception):
+                    raise x
+                return {'status': x, 'name': 'Windows'}
+            with mock.patch.object(osdep, 'get_token', kept.get), mock.patch.object(osdep, 'set_token', kept.__setitem__), \
+                    mock.patch.object(cloud_link, 'ask_join', ask), mock.patch.object(cloud_link, 'JOIN_EVERY', 0), \
+                    mock.patch('webbrowser.open', opened.append), mock.patch.object(cli, 'cmd_stop', lambda: 0), \
+                    mock.patch.object(cli, 'cmd_start', lambda: 0):
+                got, out = run_cli('slack', 'cloud', 'join', admin, 'code')[:2]
+            self.assertEqual((got, store.load_config(store.SLACK(), {}).get('cloud_url')), (code, url), out)
+            self.assertEqual(asked[0], (router, kept['cloud-key']))
+            self.assertEqual(opened, [admin + '/?computer=' + cloud_link.key_hash(kept['cloud-key'])])
+            self.assertNotIn(kept['cloud-key'], out)       # 🔒 金鑰不出現在畫面上
+
+    def test_join_restarts_and_keeps_keys_apart(self):
+        from claude_hub import cloud_link
+        admin, router = 'https://claude-hub-admin.x.workers.dev', 'wss://slack-router.x.workers.dev/connect'
+        store.save_json(store.SLACK(), {'cloud_url': router})          # 1.2 以前的設定：沒有記金鑰是給誰的
+        kept, asked, starts = {'bot-token': 'b', 'cloud-key': 'k' * 43}, [], []
+
+        def go(url, answer='ok', status='connected'):
+            store.save_json(R.STATE(), {'status': status})
+            with mock.patch.object(osdep, 'get_token', kept.get), mock.patch.object(osdep, 'set_token', kept.__setitem__), \
+                    mock.patch.object(cloud_link, 'ask_join', lambda u, k, *a: asked.append((u, k)) or {'status': answer}), \
+                    mock.patch('webbrowser.open'), mock.patch.object(cli, 'cmd_stop', lambda: 0), \
+                    mock.patch.object(cli, 'cmd_start', lambda: starts.append(1) or 0):
+                return run_cli('slack', 'cloud', 'join', url)
+        self.assertEqual((go(admin)[0], starts), (0, [1]))
+        self.assertEqual(asked[-1], (router, 'k' * 43))
+        self.assertEqual((go(admin, status='cloud_unauthorized')[0], starts), (0, [1, 1]))
+        n = len(asked)
+        self.assertNotEqual(go('https://claude-hub-admin.other.workers.dev')[0], 0)       # 🔒 不會跟著改連別的雲端
+        self.assertEqual((len(asked), store.load_config(store.SLACK(), {})['cloud_url']), (n, router))
+        run_cli('slack', 'cloud', 'off')
+        go('https://claude-hub-admin.other.workers.dev')
+        other = asked[-1][1]
+        self.assertNotEqual(other, 'k' * 43)                           # 🔒 換雲端就換金鑰
+        run_cli('slack', 'cloud', 'off')
+        with mock.patch.object(osdep, 'set_token', kept.__setitem__):
+            run_cli('slack', 'cloud', 'on', router)                    # 用 on 換回來也一樣
+        go(admin)
+        self.assertNotEqual(asked[-1][1], other)
+        run_cli('slack', 'cloud', 'off')
+
     def test_commands(self):
         import hashlib
         kept = {}
@@ -683,11 +1058,288 @@ class Cloud(Slack):
         self.assertNotIn('cloud_url', store.load_config(store.SLACK(), {}))
 
 
+class FromBoard(Cloud):
+    """從管理頁把 session 指定給頻道。"""
+
+    def key(self, sid):
+        from claude_hub.cloud_link import session_key
+        return session_key(sid)
+
+    def seen(self, s, token='tok'):
+        self.hub.handle({'cmd': 'seen', 'sessionId': s.sid, 'token': token, 'socket': s.addr, 'cwd': PROJ})
+
+    def test_list_has_every_open_session_and_nothing_private(self):
+        b, bg, gone = FakeSession('sid-b'), FakeSession('sid-bg'), FakeSession('sid-gone')
+        store.save_json(bg.card, dict(store.load_json(bg.card), kind='background'))
+        gone.down()
+        got = self.hub.sessions()
+        self.assertEqual([(s['name'], s['ready']) for s in got], [('測試 sid-a', True), ('測試 sid-b', False)])
+        self.assertEqual({k for s in got for k in s}, {'key', 'name', 'ready'})
+        self.assertNotIn('sid-b', [s['key'] for s in got])
+        self.seen(b)
+        self.assertTrue(self.hub.sessions()[1]['ready'])
+        b.up(b.addr + '-2')                                      # 重開後收訊口換了，舊通行碼不能用
+        self.assertFalse(self.hub.sessions()[1]['ready'])
+
+    def test_receiver_is_reused_and_others_get_their_own(self):
+        b = FakeSession('sid-b')
+        self.seen(b, 'tb')
+        self.assertEqual(self.hub.receive(self.key('sid-a')), 'box')      # 甲本來就在收 box
+        name = self.hub.receive(self.key('sid-b'))
+        self.assertTrue(name.startswith('s-'))
+        self.assertEqual(self.hub.receive(self.key('sid-b')), name)       # 再指定一次還是同一個
+        self.assertEqual(store.registry()['inboxes'][name]['folders'], [])
+        self.assertEqual(self.hub.boxes['box'].current, 'sid-a')          # 沒有動到資料夾收件匣的人
+        self.hub.send(name, 'slack', '給乙')
+        self.assertEqual(self.posts[-1][:2], (b.addr, 'tb'))
+
+    def test_survives_restart_of_session_and_daemon(self):
+        b = FakeSession('sid-b')
+        self.seen(b)
+        name = self.hub.receive(self.key('sid-b'))
+        hub = Hub()
+        self.assertEqual(hub.boxes[name].current, 'sid-b')
+        self.assertTrue([s for s in hub.sessions() if s['name'].endswith('sid-b')][0]['ready'])
+        b.up(b.addr + '-2')
+        self.assertFalse(hub.send(name, 'slack', '重開中')['delivered'])
+        self.assertIn(name, store.inboxes_of_session('sid-b'))
+        hub.handle(dict(b.reg('new'), inbox=None, also=[name]))
+        self.assertEqual(self.posts[-1][1], 'new')
+
+    def test_handed_over_inbox_is_not_taken_back(self):
+        b, c = FakeSession('sid-b'), FakeSession('sid-c')
+        self.seen(b)
+        self.seen(c)
+        name = self.hub.receive(self.key('sid-b'))
+        self.hub.boxes[name].register('sid-c', 'tok', c.addr, PROJ, 'x')
+        self.hub.boxes[name].handover('sid-c')
+        self.assertEqual(self.hub.receive(self.key('sid-b')), name + '-2')
+        self.assertEqual(self.hub.boxes[name].current, 'sid-c')
+
+    def test_refusals(self):
+        FakeSession('sid-b')
+        for key, why in ((self.key('sid-b'), '傳一句話'), (self.key('nobody'), '關掉'), (None, '關掉'), ('sid-a', '關掉')):
+            with self.assertRaisesRegex(ValueError, why):
+                self.hub.receive(key)
+
+    def test_odd_cards_do_not_stop_the_mail(self):
+        """登記卡格式變了或壞掉：略過那張，排隊的信照送。"""
+        for i, bad in enumerate(({'sessionId': 123}, {'name': ['x']}, {'pid': 10 ** 30}, {'updatedAt': 'x'}, {'messagingSocketPath': 5})):
+            s = FakeSession('sid-odd%d' % i)
+            store.save_json(s.card, dict(store.load_json(s.card), **bad))
+        self.assertIn('測試 sid-a', [s['name'] for s in self.hub.sessions()])
+        with mock.patch.object(self.hub, 'sessions', side_effect=TypeError('x')), mock.patch.object(self.hub.boxes['box'], 'flush') as flush:
+            self.hub.tick()
+        self.assertTrue(flush.called)
+
+    def test_locked_session_file_does_not_block_registering(self):
+        b, real = FakeSession('sid-b'), store.save_json
+
+        def save(path, *a, **kw):
+            if path == store.SESSIONS():
+                raise PermissionError('鎖住了')
+            return real(path, *a, **kw)
+        with mock.patch.object(store, 'save_json', save):
+            self.assertTrue(self.hub.handle(dict(b.reg('tb'), inbox='box', also=[]))['ok'])
+        self.assertIn('sid-b', self.hub.boxes['box'].tokens)
+
+    def test_removed_auto_inbox_does_not_bring_back_old_mail(self):
+        b = FakeSession('sid-b')
+        self.seen(b)
+        name = self.hub.receive(self.key('sid-b'))
+        b.down()
+        self.hub.send(name, 'slack', '舊信')
+        reg = store.registry()
+        del reg['inboxes'][name]
+        store.save_json(store.INBOXES(), reg)
+        self.hub.reload()
+        b.up(b.addr)
+        self.posts.clear()
+        self.hub.receive(self.key('sid-b'))
+        self.assertFalse([p for p in self.posts if '舊信' in str(p)])
+
+    def test_new_session_is_reported_at_once(self):
+        link = self.start()
+        self.hub.tick()
+        link.on.clear()
+        self.hub.tick()
+        self.assertEqual(link.on, [])                            # 沒變就不吵
+        b = FakeSession('sid-b')
+        self.hub.tick()
+        self.assertEqual(link.on, ['nudge'])
+        self.seen(b)
+        self.assertEqual(link.on, ['nudge', 'nudge'])
+        b.down()
+        self.hub.tick()
+        self.assertEqual(len(link.on), 3)
+
+    def test_take_answers_with_the_inbox(self):
+        link = self.start()
+        got = link.a[8](self.key('sid-a'))
+        self.assertEqual((got['name'], got['key'], got['session']), ('box', self.key('sid-a'), '測試 sid-a'))
+
+    def test_rooms(self):
+        from claude_hub import cloud_link
+
+        class Denied(Exception):
+            response = {'error': 'missing_scope'}
+
+        class Limited(Exception):
+            response = {'error': 'ratelimited'}
+        calls = []
+
+        def convs(types, cursor=None, **kw):
+            calls.append((types, cursor))
+            if types == 'public_channel':
+                raise Denied()
+            return {'channels': [{'id': 'C0%s' % (cursor or 'A'), 'name': 'n'}], 'response_metadata': {'next_cursor': '' if cursor else 'B'}}
+        rooms = cloud_link.Rooms(mock.Mock(users_conversations=convs), lambda m: None)
+        want = {'missing': ['channels:read'], 'list': [{'channel': 'C0A', 'name': 'n'}, {'channel': 'C0B', 'name': 'n'}]}
+        self.assertEqual(rooms(), want)
+        n = len(calls)
+        self.assertEqual((rooms(), len(calls)), (want, n))       # 一分鐘內不重查
+        rooms.again = 0
+        rooms.web = mock.Mock(users_conversations=mock.Mock(side_effect=Limited()))
+        self.assertEqual(rooms(), want)                          # 限流時沿用上一份
+
+    def test_hooks_introduce_every_session(self):
+        got = []
+        with mock.patch.object(control, 'call', lambda req, timeout=0: got.append((req['cmd'], req['sessionId'])) or {'ok': True}), \
+                mock.patch.dict(os.environ, {'CLAUDE_CODE_MESSAGING_TOKEN': 'T', 'CLAUDE_CODE_MESSAGING_SOCKET': 'S'}):
+            run_cli('hook-register', stdin=json.dumps({'cwd': TMP, 'session_id': 'sid-x'}))
+            run_cli('hook-stop', stdin=json.dumps({'cwd': TMP, 'session_id': 'sid-x'}))
+        self.assertEqual(got, [('seen', 'sid-x')] * 2)
+        self.assertFalse(os.path.exists(store.path('register')))         # 常駐程式沒開也不留下不相干的通行碼
+        with mock.patch.object(control, 'call', mock.Mock(side_effect=ConnectionRefusedError())), \
+                mock.patch.dict(os.environ, {'CLAUDE_CODE_MESSAGING_TOKEN': 'T', 'CLAUDE_CODE_MESSAGING_SOCKET': 'S'}):
+            self.assertEqual(run_cli('hook-register', stdin=json.dumps({'cwd': TMP, 'session_id': 'sid-x'}))[0], 0)
+            self.assertFalse(os.path.exists(store.path('register')))
+
+
+class AutoWake(Base):
+    """有人 @、收信的 session 沒開：寫下要叫醒誰，由 mod 來領。"""
+
+    SID = 'aaaaaaaa-0000-4000-8000-000000000001'
+    LOCAL = 'local_22222222-0000-4000-8000-000000000001'
+    real_soon = staticmethod(R.soon)
+
+    def setUp(self):
+        super().setUp()
+        from claude_hub import wake
+        app = os.path.join(store.HOME(), 'app')
+        os.makedirs(app)
+        store.save_json(os.path.join(app, self.LOCAL + '.json'), {'sessionId': self.LOCAL, 'cliSessionId': self.SID, 'isArchived': False})
+        p = mock.patch.object(wake, 'app_folders', lambda: [app])
+        p.start()
+        self.addCleanup(p.stop)
+        self.hub, self.session = Hub(), FakeSession(self.SID)
+        self.hub.handle(self.session.reg())
+        self.relay = R.Relay(self.hub)
+        p = mock.patch.object(R, 'soon', lambda fn: fn())
+        p.start()
+        self.addCleanup(p.stop)
+
+    def at(self, **kw):
+        event = dict({'type': 'app_mention', 'channel': 'C_REG', 'user': 'U_OK', 'text': '進度？', 'ts': '1.1'}, **kw)
+        return self.relay.process({'event': event}, {'U_BOT'}, lambda u: u, lambda b: b)
+
+    def state(self):
+        return self.hub.handle({'cmd': 'status', 'inbox': 'box'})['wake']
+
+    def test_mention_wakes_the_receiver(self):
+        self.session.down()
+        self.assertTrue(self.at())
+        self.assertEqual(self.state(), 'waking')
+        self.assertEqual(self.relay.box_report('box')['wake'], 'waking')
+        job = json.loads(run_cli('wake-claim')[1])
+        self.assertEqual(job['session'], self.LOCAL)
+        self.assertNotIn('進度', json.dumps(job, ensure_ascii=False))
+        self.assertEqual(run_cli('wake-claim')[1].strip(), '')
+        run_cli('wake-done', job['id'], 'failed')
+        self.assertEqual(self.state(), 'failed')
+
+    def test_only_allowed_mentions(self):
+        """🔒 名單外的人、用量到上限時，都不能把 session 叫起來。"""
+        self.session.down()
+        self.at(user='U_STRANGER')
+        store.save_json(store.USAGE(), {'seven_day': {'used_percentage': 99, 'resets_at': time.time() + 9999}, 'updated_at': time.time()})
+        self.at(ts='1.2')
+        self.assertIsNone(self.state())
+
+    def test_open_session_is_left_alone(self):
+        self.at()
+        self.assertIsNone(self.state())
+        self.assertEqual(len(self.posts), 1)
+
+    def test_opened_before_anyone_claimed(self):
+        self.session.down()
+        self.at()
+        self.session.up()
+        self.assertEqual(run_cli('wake-claim')[1].strip(), '')
+        self.assertIsNone(self.state())
+
+    def test_trouble_waking_does_not_lose_mail(self):
+        from claude_hub import inbox
+        self.session.down()
+        with mock.patch.object(inbox, 'waker', side_effect=OSError('磁碟滿了')):
+            self.assertTrue(self.at())
+        self.assertEqual(self.hub.handle({'cmd': 'status', 'inbox': 'box'})['pending'], 1)
+
+    def test_waking_never_holds_up_the_mail(self):
+        from claude_hub import inbox
+        self.session.down()
+        stuck = threading.Event()
+        self.addCleanup(stuck.set)
+        with mock.patch.object(R, 'soon', self.real_soon), mock.patch.object(inbox, 'wake_receiver', lambda name: stuck.wait(9)):
+            t = time.time()
+            self.assertTrue(self.at())
+            self.assertLess(time.time() - t, 2)
+
+    def test_no_thread_left(self):
+        """系統開不出執行緒：不能當成沒處理完而重試，信會變好幾份。"""
+        self.session.down()
+        with mock.patch.object(R, 'soon', self.real_soon), mock.patch.object(R.threading, 'Thread', side_effect=RuntimeError('開不出來')):
+            self.assertTrue(self.at())
+        self.assertEqual(self.hub.handle({'cmd': 'status', 'inbox': 'box'})['pending'], 1)
+
+    def test_wake_file_trouble_does_not_hide_sessions(self):
+        from claude_hub import inbox
+        told = []
+        self.hub.on_change = lambda: told.append(1)
+        with mock.patch.object(inbox.wake.Wake, 'settle', side_effect=PermissionError(13, '被佔用')):
+            self.hub.tick()
+        self.assertEqual(told, [1])
+
+    def test_notice_trouble_does_not_open_the_loop_guard(self):
+        sent, real = [], self.hub.send
+
+        def send(name, who, text):
+            if '防迴圈' in text:
+                raise OSError('磁碟滿了')
+            sent.append(text)
+            return real(name, who, text)
+        with mock.patch.object(self.hub, 'send', send):
+            for n in range(R.ANY_TRIGGERS_PER_THREAD + 1):
+                self.at(ts='2.%d' % n, thread_ts='2.0')
+        self.assertEqual(len(sent), R.ANY_TRIGGERS_PER_THREAD)
+
+    def test_closed_right_after_waking(self):
+        """叫醒後馬上被關掉：常駐程式看過它開著，之後不能一直顯示叫醒失敗。"""
+        self.session.down()
+        self.at()
+        run_cli('wake-claim')
+        self.session.up()
+        self.hub.tick()
+        self.session.down()
+        self.assertIsNone(self.state())
+
+
 class RealDaemon(Base):
     def test_start_send_stop(self):
         def hub(*a, **kw):
             return subprocess.run([sys.executable, '-m', 'claude_hub', *a], capture_output=True, encoding='utf-8',
                                   timeout=30, **kw)
+        self.addCleanup(hub, 'stop')                              # 開到一半失敗也要收掉，不留背景程式
         self.assertEqual(hub('start').returncode, 0)
         try:
             self.assertEqual(hub('serve').returncode, 0)          # 第二支自己讓開

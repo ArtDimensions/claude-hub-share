@@ -1,6 +1,6 @@
 ﻿# claude-hub 安裝／更新。可以重複執行：設定與信件紀錄都會保留。
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1
-#   加 -UsageMod：另外裝「週用量」外掛，讓用量快滿時自動擋 Slack
+#   加 -UsageMod：另外裝外掛：用量快滿時自動擋 Slack，以及有人 @ 時自動叫醒沒開的 session（裝過的話，之後更新會自動一起換）
 param([switch]$UsageMod)
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }   # 沒有主控台視窗時（例如由 Claude 執行）會失敗，不影響安裝
@@ -60,16 +60,24 @@ $Shortcut.Description = 'claude-hub：Slack 與本機 Claude session 的收件�
 $Shortcut.Save()
 Write-Host "開機啟動：$Link"
 
-# 6. 週用量外掛（選用）
-if ($UsageMod) {
-    $Mod = Join-Path $HubHome 'usage-mod'
+# 6. 週用量與自動叫醒外掛（選用；裝過就跟著更新）
+$Mod = Join-Path $HubHome 'usage-mod'
+if ($UsageMod -or (Test-Path (Join-Path $Mod 'hooks\register.ts'))) {
+    # 🔧 路徑會放進 TypeScript 的單引號字串：反斜線改斜線，使用者名稱裡的單引號要跳脫
+    $TsExe = $Exe.Replace('\', '/').Replace("'", "\'")
+    $TsHome = $HubHome.Replace('\', '/').Replace("'", "\'")
     New-Item -ItemType Directory -Force -Path $Mod | Out-Null
     Copy-Item -Path (Join-Path $Here 'usage-mod\*') -Destination $Mod -Recurse -Force
     $Ts = Join-Path $Mod 'hooks\register.ts'
-    $Text = [System.IO.File]::ReadAllText($Ts).Replace('__CLAUDE_HUB_EXE__', $Exe.Replace('\', '/'))
+    $Text = [System.IO.File]::ReadAllText($Ts).Replace('__CLAUDE_HUB_EXE__', $TsExe)
+    [System.IO.File]::WriteAllText($Ts, $Text, (New-Object System.Text.UTF8Encoding($false)))
+    $Ts = Join-Path $Mod 'hooks\wake.ts'
+    $Text = [System.IO.File]::ReadAllText($Ts).Replace('__CLAUDE_HUB_EXE__', $TsExe).Replace('__CLAUDE_HUB_HOME__', $TsHome)
     [System.IO.File]::WriteAllText($Ts, $Text, (New-Object System.Text.UTF8Encoding($false)))
     $Old = [Environment]::GetEnvironmentVariable('CLAUDE_CODE_PLUGIN_DIRS', 'User')
-    if (-not $Old) {
+    if (-not $UsageMod) {
+        Write-Host '外掛已一起更新；Claude 要完全關掉重開才會用新的'   # 🔧 不動環境變數：可能是使用者自己停用的
+    } elseif (-not $Old) {
         [Environment]::SetEnvironmentVariable('CLAUDE_CODE_PLUGIN_DIRS', $Mod, 'User')
         Write-Host '週用量外掛已裝；Claude 要完全關掉重開才會載入'
     } elseif ($Old -ne $Mod) {

@@ -2,7 +2,7 @@
 
 在 Slack 頻道 @ 機器人，訊息就送進你電腦上指定的那個 Claude Code session；Claude 做完，再由機器人回到原討論串。
 
-運作原理和設定檔寫在 [docs/運作說明.md](docs/運作說明.md)。
+運作原理和設定檔寫在 [docs/運作說明.md](docs/運作說明.md)。裝好之後 Claude 平常怎麼收信、回信、換設定，寫在 [docs/AI操作說明.md](docs/AI操作說明.md)。
 
 ## 裝之前先知道
 
@@ -92,22 +92,25 @@ $hub = "$env:USERPROFILE\.claude-hub\venv\Scripts\claude-hub.exe"
 
 在專案的 `CLAUDE.md` 加一節，寫清楚頻道裡的人可以直接要求什麼、什麼要先問你。範本在 [docs/CLAUDE.md範本.md](docs/CLAUDE.md範本.md)。沒寫的話，Claude 會一直回頭找你授權，或做了你沒打算開放的事。
 
-## 7. 週用量上限（選用）
+## 7. 週用量上限與自動叫醒（選用）
 
-讓週用量到 97% 時由機器人直接回「已達上限」，不叫醒 Claude：
+裝一個外掛，多兩個功能：
+
+- 週用量到 97% 時由機器人直接回「已達上限」，不叫醒 Claude。
+- 有人 @、收信的 session 沒開時，自動請 Claude App 打開它。封存的不會被叫醒；同一個 session 一小時最多叫 3 次。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -UsageMod
 ```
 
-裝完要完全關掉 Claude 再重開。門檻可以改：`& $hub slack threshold 95`。不裝也能正常收信，只是不會自動擋。
+裝完要完全關掉 Claude 再重開。門檻可以改：`& $hub slack threshold 95`。不裝也能正常收信，只是不會自動擋，session 沒開時信會排隊，管理頁會顯示叫醒失敗。
 
 ## 平常會用到的指令
 
 | 想做的事 | 指令 |
 |---|---|
 | 看全部狀態 | `& $hub status` |
-| 換另一個 session 收件 | 在那個 session 請 Claude 跑 `claude-hub.exe handover` |
+| 換另一個 session 收件 | 在那個 session 請 Claude 跑 `claude-hub.exe handover`。開在別的資料夾也可以，後面加收件匣名稱；之後重開會自己接回來 |
 | 暫停或恢復一個頻道 | `& $hub slack channel off C0XXXXXXX`（`on` 恢復） |
 | 暫停或恢復全部 Slack | `& $hub slack off`（`on` 恢復） |
 | 暫停一個人，不讓對方看到提示 | `& $hub slack mute C0XXXXXXX U0XXXXXXX`（`unmute` 恢復） |
@@ -119,7 +122,17 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -UsageMod
 
 ## 改用雲端分流（選用）
 
-Slack 先把訊息送到雲端，再分給負責該頻道的電腦，關機時會排隊。雲端程式與完整步驟在另一個資料夾 `slack-router`，這台電腦只要做兩件事：
+Slack 先把訊息送到雲端，再分給負責該頻道的電腦，關機時會排隊。雲端程式與完整步驟在另一個資料夾 `slack-router`。
+
+有部署管理頁的話，在管理頁按「接上電腦」，複製給你的那一行來跑，長得像這樣：
+
+```powershell
+& $hub slack cloud join https://claude-hub-admin.你的子網域.workers.dev 邀請碼
+```
+
+它會顯示比對碼並打開管理頁，確認比對碼一樣再按「允許」，這台就會改由雲端收信。原本直接連 Slack 的電腦只會登記，不會改收信方式，因為 Slack App 要一起切換。
+
+沒有管理頁的話：
 
 ```powershell
 & $hub slack cloud key
@@ -134,6 +147,10 @@ Slack 先把訊息送到雲端，再分給負責該頻道的電腦，關機時�
 ```
 
 `& $hub status` 看到「Slack：connected」就是好了。用雲端分流不需要 `xapp-` token，`slack login` 問到時按 Enter 跳過。
+
+這台要用好幾個機器人時，自己在 PowerShell 跑 `& $hub slack bot add` 貼上另一個的 `xoxb-` token，再 `& $hub stop`、`& $hub start`。`& $hub slack bot` 列出目前有哪些。雲端那邊的設定看 `slack-router/README.md` 的「再加一個機器人」。
+
+有部署管理頁的話，頻道、名單、開關、用量上限都在那裡改，這台不用登記收件匣：新開的 session 會自己出現在管理頁，拖到頻道就開始收。Claude 要看或改時用 `claude-hub board`（`& $hub board help` 看用法），名單、新增與移除頻道、換電腦只能提出，要你在管理頁同意。在管理頁設定過的頻道會自動記進這台的 `slack.json`，這裡的指令不能改它。
 
 ## 出問題時
 
@@ -163,5 +180,5 @@ Slack 先把訊息送到雲端，再分給負責該頻道的電腦，關機時�
 
 ## 更新與移除
 
-- 更新：在 repo 資料夾 `git pull`，再重跑 `install.ps1`，設定與紀錄會保留。
+- 更新：在 repo 資料夾 `git pull`，再重跑 `install.ps1`，設定與紀錄會保留。裝過第 7 節的外掛會一起更新，更新後要完全關掉 Claude 再重開。
 - 移除：`powershell -ExecutionPolicy Bypass -File .\uninstall.ps1`，設定與信件紀錄預設留著；加 `-All` 連資料一起刪。

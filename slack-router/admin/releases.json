@@ -1,0 +1,12 @@
+{
+  "windows": {
+    "latest": "1.6.0",
+    "digests": {
+      "9058dfd8d35aa9ac334ba2c3d25fb18984a3349bf80989d2bab13e9f04eabdd0": "1.3.0",
+      "8aa7b4cced386cb99b7de5d4ea38de0d67f6c68bb474e5dc9de6032f7b2dd3f9": "1.3.1",
+      "3041c0cb60143d080f8766039b496762204b0df219bce7d67ed62dc59c14d80e": "1.4.0",
+      "4111cc220cd04a3f89740e28ca1166c0be23ac10aaa6863d04182ae9cf8f9bb6": "1.5.0",
+      "a3e3925aa00e7ec341b20cade0c9f6280a1f2f958dffa86895af0f69495e5a9b": "1.6.0"
+    }
+  }
+}

@@ -1,3 +1,5 @@
+import { startWake } from './wake'
+
 /**
  * 把週用量交給 claude-hub，讓 Slack 用量閘門知道現在用了多少。
  * 🎯 讀的是引擎手上最後一次 API 回應本來就帶的數字：不多送請求、不用模型、不碰登入資料。
@@ -24,6 +26,7 @@ async function write($: any, windows: readonly any[]) {
 export const register = (on: any) => {
   on('session.start', async ($: any, e: any, next: any) => {
     const result = await next(e)
+    startWake($)
     await $.session.usage().then((u: any) => write($, u.rateLimits)).catch(() => undefined)
     return result
   })
