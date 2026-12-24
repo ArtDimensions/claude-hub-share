@@ -45,6 +45,7 @@ claude-hub 裝好之後，負責收信的 Claude 照這份做。還沒裝好的�
 | 頻道開、關 | `$hub board on <頻道>`、`$hub board off <頻道>` |
 | 電腦暫停、恢復收信 | `$hub board pause <電腦>`、`$hub board resume <電腦>` |
 | 週用量上限 | `$hub board limit <百分比>` |
+| 回覆下面自動帶剩餘用量 | `$hub slack usage-line on`、`off`（這行由程式加，回覆內容裡不用自己寫） |
 
 沒有用雲端分流時，換 session 是在要接手的 session 裡跑 `$hub handover`，開關頻道是 `$hub slack channel on|off <頻道 ID>`。
 

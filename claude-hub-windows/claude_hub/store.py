@@ -188,10 +188,10 @@ def local_time(epoch):
         return datetime.datetime.fromtimestamp(epoch, datetime.timezone(datetime.timedelta(hours=8)))
 
 
-def reset_label(epoch):
+def reset_label(epoch, zone=True):
     """1796796000 → '12/9（三）14:00（台北時間）'。時間一律由資料換算，不寫死週三。"""
     t = local_time(epoch)
-    return '%d/%d（%s）%s（台北時間）' % (t.month, t.day, WEEKDAYS[t.weekday()], t.strftime('%H:%M'))
+    return '%d/%d（%s）%s%s' % (t.month, t.day, WEEKDAYS[t.weekday()], t.strftime('%H:%M'), '（台北時間）' if zone else '')
 
 
 # ───────────────────────── 未結案討論串 ─────────────────────────

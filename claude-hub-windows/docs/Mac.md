@@ -43,6 +43,10 @@ README 裡寫 `& $hub …` 的地方，在 Mac 改成 `$hub …`，後面都一�
 
 它會在 `~/.claude/settings.json` 的 `env` 加上 `CLAUDE_CODE_PLUGIN_DIRS`。裝完要完全結束 Claude 再打開。
 
+要在每則 Slack 回覆下面帶上本週剩餘用量（頻道裡每個人都看得到），再跑：
+
+    $hub slack usage-line on
+
 ## 只有 Mac 會遇到的狀況
 
 | 狀況 | 處理 |

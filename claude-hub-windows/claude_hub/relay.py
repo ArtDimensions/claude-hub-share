@@ -29,11 +29,13 @@ ACK_EMOJI = 'eyes'
 ACK_RETRY = 60             # 秒；暫時性錯誤隔多久再按一次
 ACK_GIVE_UP = {'missing_scope', 'message_not_found', 'channel_not_found', 'not_in_channel', 'is_archived',
                'too_many_reactions', 'no_permission', 'bad_timestamp'}   # 再試也不會成功
+EXTRA_REFUSED = {'invalid_blocks', 'invalid_blocks_format', 'invalid_attachments', 'attachment_payload_limit_exceeded'}
 ACK_KEEP = 7 * 86400       # 一直沒送達的信，7 天後就不再等著按
 DEFAULTS = {
     'enabled': True,
     'owner_name': '使用者',
     'usage': {'threshold': 97, 'stale_hours': 6},
+    'usage_in_reply': False,       # 頻道裡每個人都看得到，所以要自己打開
     'not_allowed_notice': '這個頻道的 Claude 只接受指定成員的指示，這則不會轉進來。',
     'usage_notice': 'Claude 本週用量已達上限，請在 {reset} 後重新發送。',
     'channels': {},
@@ -427,6 +429,18 @@ def web_client(app=''):
     return WebClient(token=token) if token else None
 
 
+def usage_line(cfg):
+    """回覆下面那行剩餘用量。沒打開，或數字不可靠（沒有、太舊、已經過了重置時間）時是 None，寧可不寫也不寫錯。"""
+    if not cfg.get('usage_in_reply'):
+        return None
+    cache = store.load_json(store.USAGE(), {})
+    _, resets, why = store.usage_gate(cache, 101, (cfg.get('usage') or {}).get('stale_hours', 6))
+    if why != 'ok':
+        return None
+    left = max(0, int(100 - cache['seven_day']['used_percentage']))
+    return 'Claude 本週用量剩 %d%%，%s 重置' % (left, store.reset_label(resets, zone=False))
+
+
 def post_reply(cfg, channel, thread, text, session_id, web=None):
     """→ (頻道設定, Slack 回應)。不能發時丟 ValueError。"""
     chan = resolve_post_target(cfg, channel, session_id)
@@ -436,7 +450,19 @@ def post_reply(cfg, channel, thread, text, session_id, web=None):
         # 🔒 缺的是哪個就說哪個，不能改用另一個機器人回
         raise ValueError('%s裡沒有機器人 %s 的 token，先跑 claude-hub slack bot add' % (osdep.VAULT, app) if app else
                          '%s裡沒有 bot token，先跑 claude-hub slack login' % osdep.VAULT)
-    r = web.chat_postMessage(channel=cid, text=text, thread_ts=thread)
+    line = usage_line(cfg)
+    # 🎯 放在附件：本文照原樣送，不受區塊的長度與格式限制；讀討論串當背景時也只看得到本文
+    extra = {'attachments': [{'fallback': line, 'blocks': [
+        {'type': 'context', 'elements': [{'type': 'plain_text', 'text': line}]}]}]} if line else {}
+    try:
+        r = web.chat_postMessage(channel=cid, text=text, thread_ts=thread, **extra)
+    except Exception as e:   # noqa: BLE001 —— 只處理「這行格式不收」，其他照樣往外丟
+        # 🔒 只有確定沒發出去的錯誤才重送，否則同一則會出現兩次
+        code = (getattr(e, 'response', None) or {}).get('error')
+        if not line or code not in EXTRA_REFUSED:
+            raise
+        log('用量那行 Slack 不收（%s），只送本文' % code)
+        r = web.chat_postMessage(channel=cid, text=text, thread_ts=thread)
     log('post ch=%s thread=%s ts=%s' % (channel, thread, r.get('ts')))
     return chan, r
 

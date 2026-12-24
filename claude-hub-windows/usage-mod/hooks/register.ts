@@ -10,17 +10,23 @@ import { startWake } from './wake'
 const CLI = '__CLAUDE_HUB_EXE__' // 安裝程式會換成實際路徑
 
 let lastWritten = ''
+let writtenAt = 0
 
 async function write($: any, windows: readonly any[]) {
   const week = windows?.find((w: any) => w.kind === 'seven_day')
   if (!week?.resetsAt) return
   const key = `${week.percentUsed}@${week.resetsAt}`
-  if (key === lastWritten) return
+  // 🔧 數字沒變也每小時寫一次：不寫的話會被當成太久沒更新，回覆就不帶用量
+  const now = await $.clock.now()
+  if (key === lastWritten && now - writtenAt < 3_600_000) return
   const r = await $.process.run(
     [CLI, 'usage-write', '--percent', String(week.percentUsed), '--resets-at', week.resetsAt],
     { timeoutMs: 5_000 },
   )
-  if (r.exitCode === 0) lastWritten = key
+  if (r.exitCode === 0) {
+    lastWritten = key
+    writtenAt = now
+  }
 }
 
 export const register = (on: any) => {

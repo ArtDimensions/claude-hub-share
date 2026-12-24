@@ -11,6 +11,7 @@
   claude-hub slack on|off                        Slack 收件總開關
   claude-hub slack mute|unmute <頻道ID> <使用者ID>
   claude-hub slack threshold <百分比>            週用量到這個數字就先擋 Slack
+  claude-hub slack usage-line on|off             每則回覆下面帶上本週剩餘用量（頻道裡每個人都看得到）
   claude-hub slack cloud join <管理頁網址> <邀請碼>   申請接上雲端，等管理頁允許後自動改由雲端收信
   claude-hub slack cloud key                     產生這台電腦的雲端金鑰，印出要交給雲端的識別碼
   claude-hub slack cloud on <wss://…/connect>    改由雲端分流收信
@@ -405,6 +406,13 @@ def change_slack(cmd, rest):
         cfg['enabled'] = cmd == 'on'
         save_slack(cfg)
         say('Slack 收件：%s' % ('開' if cfg['enabled'] else '關'))
+        return 0
+    if cmd == 'usage-line' and rest in (['on'], ['off']):
+        cfg['usage_in_reply'] = rest == ['on']
+        save_slack(cfg)
+        say('回覆下面%s本週剩餘用量' % ('會帶上' if cfg['usage_in_reply'] else '不帶'))
+        if cfg['usage_in_reply'] and not store.load_json(store.USAGE(), None):
+            say('⚠️ 還沒有用量資料，要先裝週用量外掛（見 README 第 7 步）')
         return 0
     if cmd == 'threshold' and len(rest) == 1:
         try:

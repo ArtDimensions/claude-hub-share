@@ -824,6 +824,44 @@ class Cloud(Slack):
             with self.assertRaises(ValueError):                         # 缺主要機器人的 token：不能改用第二個回
                 R.post_reply(cfg, 'C_NEW', '1.1', '好', 'sid-a')
 
+    def test_reply_shows_what_is_left(self):
+        """回覆下面自動帶用量：要打開才有；數字不可靠時不寫；加不上去也不能害回覆送不出去。"""
+        cfg = store.load_json(store.SLACK())
+        chan = next(iter(cfg['channels']))
+        web, resets = mock.Mock(), time.time() + 3 * 86400
+        web.chat_postMessage.return_value = {'ts': '8.8'}
+
+        def reply(used=43, resets=resets, age=0):
+            store.save_json(store.USAGE(), {'seven_day': {'used_percentage': used, 'resets_at': resets}, 'updated_at': time.time() - age})
+            web.chat_postMessage.reset_mock()
+            R.post_reply(R.load_config(), chan, '1.1', '好 *a*', 'sid-a', web)
+            sent = web.chat_postMessage.call_args[1]
+            self.assertEqual(sent['text'], '好 *a*')                    # 本文原封不動
+            return sent.get('attachments')
+        self.assertIsNone(reply())                                      # 沒打開
+        self.assertEqual(run_cli('slack', 'usage-line', 'on')[0], 0)
+        line = reply()[0]['blocks'][0]
+        self.assertEqual(line['type'], 'context')
+        self.assertIn('本週用量剩 57%', line['elements'][0]['text'])
+        self.assertIn(store.reset_label(resets).split('（台北')[0], line['elements'][0]['text'])
+        self.assertIn('剩 0%', reply(used=100)[0]['fallback'])
+        self.assertIsNone(reply(age=7 * 3600))                          # 太久沒更新
+        self.assertIsNone(reply(resets=time.time() - 60))               # 已經重置，還沒有新數字
+        os.remove(store.USAGE())
+        R.post_reply(R.load_config(), chan, '1.1', '好', 'sid-a', web)
+        self.assertNotIn('attachments', web.chat_postMessage.call_args[1])
+
+        class Refused(Exception):
+            response = {'error': 'invalid_blocks'}
+        web.chat_postMessage.side_effect = [Refused(), {'ts': '9.9'}]
+        self.assertIsNone(reply())                                      # Slack 不收附加的那行：只送本文
+        web.chat_postMessage.side_effect = Refused.__class__('Down', (Exception,), {'response': {'error': 'fatal_error'}})()
+        with self.assertRaises(Exception):                              # 其他錯誤不重送，可能已經發出去了
+            reply()
+        self.assertEqual(web.chat_postMessage.call_count, 1)
+        run_cli('slack', 'usage-line', 'off')
+        self.assertFalse(R.load_config()['usage_in_reply'])
+
     def test_message_for_a_bot_without_token(self):
         handle = self.start().a[3]
         self.assertIs(handle(dict(ev(channel='C_NEW'), api_app_id='A0OTHER9'), self.MANAGED), False)

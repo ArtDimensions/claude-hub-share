@@ -90,6 +90,7 @@ claude-hub 分成兩個部分：
 
 1. 和使用者一起把 `claude-hub-windows/docs/CLAUDE.md範本.md` 填好，放進專案的 `CLAUDE.md`：哪些事頻道裡的人可以直接要求，哪些要先問使用者。這決定別人能叫你做什麼，內容要由使用者拍板。
 2. 問使用者要不要裝自動叫醒：有人 @、session 沒開時，自動請 Claude App 打開它。要的話，Windows 跑 `install.ps1 -UsageMod`，Mac 跑 `install.sh --usage-mod`。它會多設一個環境變數，裝完要完全關掉 Claude 再重開。
+   裝了之後，再問要不要讓每則 Slack 回覆下面自動帶上本週剩餘用量。**頻道裡每個人都看得到**，使用者說要才跑 `$hub slack usage-line on`。
 3. 在同一節 `CLAUDE.md` 加一行：「收信、回信、換設定照 <這個 repo 的完整路徑>/claude-hub-windows/docs/AI操作說明.md」，之後的 session 才找得到。
 4. 提醒使用者：名單上的人都能指揮這台電腦的 Claude。要加人，有管理頁就在管理頁加，沒有就用 `--allow` 重新登記。
 5. 告訴使用者怎麼暫停：`$hub slack off`，或管理頁上的開關。

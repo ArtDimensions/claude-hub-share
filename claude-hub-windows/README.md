@@ -107,6 +107,12 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -UsageMod
 
 裝完要完全關掉 Claude 再重開。門檻可以改：`& $hub slack threshold 95`。不裝也能正常收信，只是不會自動擋，session 沒開時信會排隊，管理頁會顯示叫醒失敗。
 
+裝了外掛後，也可以在每則 Slack 回覆的最下面自動帶一行「Claude 本週用量剩 57%，12/30（三）14:00 重置」。這行由程式加，不花額度；數字太舊時不顯示。頻道裡每個人都看得到，所以預設是關的：
+
+```powershell
+& $hub slack usage-line on
+```
+
 ## 平常會用到的指令
 
 | 想做的事 | 指令 |
